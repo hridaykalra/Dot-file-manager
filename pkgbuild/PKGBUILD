@@ -1,9 +1,9 @@
 pkgname=dot-file-manager
 pkgver=1.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Native Omarchy desktop profile and backup manager'
 arch=('x86_64' 'aarch64')
-license=('LicenseRef-Unspecified')
+license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'python')
 optdepends=('git: import Git profiles' 'qt6-wayland: launch on Wayland'
             'xdg-desktop-portal: native folder chooser')
