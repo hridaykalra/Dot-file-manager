@@ -1,0 +1,776 @@
+"""JSON command interface used by the Qt desktop and isolated tests."""
+import difflib
+import fcntl
+import html
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from files import Tree, digest, parts
+from plugins import (BUILTIN_ROOT, PLUGIN_ROOT, SHELL_PATH, ShellComponents, bundled_manifests,
+                     installed_manifests)
+from profiles import Profiles, PROTECTED, allowed, category, directory_scope, discover, mappings, protection, scoped_live_files
+from resources import desktop_memory, mapped_storage
+from storage import Storage
+from transactions import Transactions
+
+EDIT_LIMIT = 1024 * 1024
+UNEDITABLE_TEXT = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]")
+
+
+def legacy_roots(data):
+    if "DOT_MANAGER_LEGACY" in os.environ:
+        return [Path(path) for path in os.environ["DOT_MANAGER_LEGACY"].split(os.pathsep) if path]
+    return [data.parent / "omarchy-dotfiles-manager", Path.home() / ".local/share/omarchy-dotfiles-manager",
+            Path(__file__).resolve().parent.parent, Path.home() / "Projects/Dot file manager"]
+
+
+def platform():
+    version = ""
+    try:
+        result = subprocess.run(["pacman", "-Q", "omarchy"], capture_output=True, text=True, timeout=3)
+        if result.returncode == 0:
+            version = result.stdout.strip().split(maxsplit=1)[1]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        pass
+    return dict(omarchy=version, desktop=os.environ.get("XDG_CURRENT_DESKTOP", "Linux"))
+
+
+def file_count(count):
+    return f"{count} {'file' if count == 1 else 'files'}"
+
+
+def fdiff(left, right):
+    def decode(data):
+        if data is None:
+            return []
+        if b"\0" in data[:150000]:
+            return ["Binary file"]
+        text = data[:150000].decode("utf-8", errors="replace").splitlines(keepends=True)
+        if len(data) > 150000 or len(text) > 3000:
+            return text[:3000] + ["… Preview truncated"]
+        return text
+    a, b = decode(left), decode(right)
+    sides = [[], []]
+    for tag, ac, ae, bc, be in difflib.SequenceMatcher(None, a, b).get_opcodes():
+        for offset in range(max(ae - ac, be - bc)):
+            for index, (lines, start, end) in enumerate(((a, ac, ae), (b, bc, be))):
+                line = start + offset
+                color = "#bbc6d8" if tag == "equal" else ("#ff9db0" if index == 0 else "#80e2ba")
+                if line >= end:
+                    sides[index].append('<span style="color:#647087">·</span>')
+                    continue
+                shown = html.escape(lines[line].rstrip("\n")).replace(" ", "&nbsp;").replace("\t", "&nbsp;" * 4)
+                sides[index].append(f'<span style="color:#647087">{line + 1:4d}</span>  '
+                                    f'<span style="color:{color}">{shown}</span>')
+    return dict(left="<pre>" + "\n".join(sides[0]) + "</pre>", right="<pre>" + "\n".join(sides[1]) + "</pre>")
+
+
+class Engine:
+    def __init__(self, storage, home):
+        self.store = storage
+        self.profiles = Profiles(storage)
+        self.transaction = Transactions(storage, home)
+        self.live = self.transaction.live
+
+    def profile(self, pid):
+        profile = self.profiles.all(self.state).get(pid)
+        if not profile:
+            raise ValueError("Profile could not be found")
+        if profile["kind"] == "invalid":
+            raise ValueError(profile["caution"])
+        return profile
+
+    def index(self):
+        profiles = self.profiles.all(self.state)
+        rows = []
+        active_id = self.state.get("active")
+        for item in profiles.values():
+            caution = item["caution"]
+            count = 0
+            if item["kind"] != "invalid":
+                try:
+                    disabled = self.disabled(item)
+                    count = sum(not info["reason"] and path not in disabled
+                                for path, info in mappings(item, self.state["settings"]).items())
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    caution = str(error)
+            rows.append({k: v for k, v in item.items() if k in (
+                "id", "name", "kind", "description", "created", "source", "version", "legacy"
+            )} | dict(count=count, caution=caution, active=item["id"] == active_id,
+                      default=item["id"] == self.state["settings"].get("default")))
+        rows.sort(key=lambda row: (row["kind"] != "stock", row["name"].casefold(), row["id"]))
+        hidden = self.profiles.all(self.state | {"hidden": []}) if self.state["hidden"] else {}
+        removed = [dict(id=pid, name=hidden[pid]["name"]) for pid in self.state["hidden"] if pid in hidden]
+        return dict(profiles=rows, active=active_id, backups=self.store.summaries(), protected=PROTECTED, removed=removed,
+                    settings=self.state["settings"], activity=self.state["activity"],
+                    tracked=len(self.state["tracked"]))
+
+    def disabled(self, profile):
+        return self.state["disabled"].get(profile["id"], profile.get("disabled", []))
+
+    def plugin_context(self, pid):
+        profile = self.profile(pid)
+        candidates = mappings(profile, self.state["settings"])
+        candidate = candidates.get(SHELL_PATH)
+        disabled = set(self.disabled(profile))
+        if not candidate or candidate["reason"] or SHELL_PATH in disabled:
+            return None
+        live = (self.state.get("active") == pid and self.state["owners"].get(SHELL_PATH) == pid
+                and self.live.kind(SHELL_PATH) == "file")
+        data = self.current(SHELL_PATH) if live else self.profiles.read_file(profile, candidate)
+        if data[0] is None:
+            return None
+        if len(data[0]) > EDIT_LIMIT:
+            raise ValueError("The plugin controls support shell.json files up to 1 MiB")
+        original = Tree(profile["folder"])
+        size = original.file_size(candidate["source"])
+        if size is None or size > EDIT_LIMIT:
+            raise ValueError("The original profile shell.json is unavailable or too large")
+        baseline, _ = original.read(candidate["source"])
+        bundled = bundled_manifests(self.profiles, profile, candidates, disabled)
+        catalog = installed_manifests(BUILTIN_ROOT, builtin=True)
+        catalog.update(installed_manifests(self.live.root, PLUGIN_ROOT))
+        catalog.update(bundled)
+        stored = self.state["plugin_placements"].get(pid, {})
+        if stored.get("source") != candidate["source"]:
+            stored = {}
+        default_bar = ShellComponents(baseline, catalog, bundled, {}).bar_id()
+        model = ShellComponents(data[0], catalog, bundled, stored.get("widgets", {}),
+                                default_bar, stored.get("previous_bar", ""))
+        return model, candidate["source"], live, data, baseline
+
+    def plugin_action(self, action, args):
+        pid = args["id"]
+        context = self.plugin_context(pid)
+        if not context:
+            reason = "This profile needs an enabled mapping for .config/omarchy/shell.json"
+            if action == "plugin-list":
+                return dict(id=pid, rows=[], reason=reason, live=False)
+            raise ValueError(reason)
+        model, source, live, current, baseline = context
+        if action == "plugin-list":
+            return dict(id=pid, rows=model.display_rows(), reason="", live=live)
+        category = args.get("category")
+        if category is not None:
+            candidate, related = model.reset(baseline, category)
+            if (model.config, model.parked, model.previous_bar) == (
+                    candidate.config, candidate.parked, candidate.previous_bar):
+                label = "plugins" if category == "plugin" else "widgets"
+                return dict(id=pid, message=f"The profile’s {label} already match their defaults")
+            plan = dict(category=category, related=related, target=digest(candidate.serialize()))
+            token = model.token(plan, pid, source)
+            message = f"Restored {'plugin' if category == 'plugin' else 'widget'} defaults"
+        else:
+            plan = model.plan(args["key"], args["enabled"])
+            plan["name"] = model.rows[plan["key"]]["name"]
+            token = model.token(plan, pid, source)
+            verb = "Enabled" if plan["enabled"] else "Disabled"
+            message = f"{verb} {plan['name']}"
+        if action == "plugin-plan":
+            return dict(plan, id=pid, token=token)
+        if args["token"] != token:
+            raise ValueError("The plugin configuration changed. Refresh the list and try again.")
+        if category is None:
+            model.apply(plan)
+            candidate = model.rebuild()
+        updated, parked = candidate.serialize(), candidate.parked
+        rows = candidate.display_rows()
+        desired = self.store.put(updated, current[1])
+        self.state["file_edits"].setdefault(pid, {})[SHELL_PATH] = dict(source=source, object=desired)
+        self.state["plugin_placements"][pid] = dict(source=source, widgets=parked, previous_bar=candidate.previous_bar)
+        if live:
+            tracked = self.state["tracked"] | {SHELL_PATH: desired}
+            warning = self.transaction.apply(self.state, {SHELL_PATH: (self.record(current), desired)},
+                                             pid, tracked, self.state["owners"],
+                                             f"Before changing plugins · {self.profile(pid)['name']}", message)
+            if warning:
+                message += f" · {warning}"
+        else:
+            self.store.commit(self.state, message)
+        return dict(id=pid, rows=rows, live=live, message=message, refresh=True)
+
+    def home_usage(self):
+        active = self.state.get("active") or ""
+        size = None
+        if active:
+            try:
+                profile = self.profile(active)
+                candidates = mappings(profile, self.state["settings"])
+                size = mapped_storage(profile, candidates, self.disabled(profile), self.store.root / "objects")
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        files = self.config(None) if self.state["tracked"] else []
+        return dict(id=active, storage=size, memory=desktop_memory(), files=files)
+
+    def current(self, path):
+        if not allowed(path):
+            raise ValueError("Path is outside supported configuration locations")
+        return self.live.read(path)
+
+    def config(self, pid):
+        if pid:
+            profile = self.profile(pid)
+            candidates = mappings(profile, self.state["settings"])
+            disabled = self.disabled(profile)
+            for path in scoped_live_files(self.live, profile["mappings"]):
+                candidates.setdefault(path, dict(source="", reason=protection(path, self.state["settings"]),
+                                                 category=category(path)))
+        else:
+            rules = discover(self.live, live=True)
+            candidates = mappings(dict(folder=str(self.live.root), mappings=rules), self.state["settings"])
+            disabled = []
+        # Previously applied paths remain visible even if the new profile does not manage them.
+        for path in self.state["tracked"]:
+            candidates.setdefault(path, dict(source="", reason=protection(path, self.state["settings"]),
+                                             category=category(path)))
+        rows = []
+        active = self.state.get("active")
+        profiles = self.profiles.all(self.state)
+        for path, item in sorted(candidates.items()):
+            reason = item["reason"]
+            baseline = self.state["tracked"].get(path)
+            try:
+                current = self.live.fingerprint(path)
+                status = "Local edits" if baseline and baseline != current else ("Present" if current else "Missing")
+            except (OSError, ValueError) as error:
+                status = "Unavailable"
+                reason = reason or str(error)
+            owner = profiles.get(self.state["owners"].get(path, active), {}).get("name", "") if baseline else ""
+            if pid and item["source"]:
+                owner = profile["name"]
+            editable = (bool(item["source"] and not item["reason"] and profile["kind"] != "stock") if pid
+                        else bool(not reason and status in {"Present", "Local edits"} and current))
+            rows.append(item | dict(path=path, status=status, reason=reason, owner=owner,
+                                    managed=bool(item["source"] and pid and path not in disabled and not reason
+                                                 or baseline and not reason and path not in disabled),
+                                    included=path not in disabled, editable=editable))
+        return rows
+
+    def source_data(self, profile, path):
+        candidate = mappings(profile, self.state["settings"]).get(path)
+        if not candidate:
+            return None, 0
+        return self.profiles.read_file(profile, candidate)
+
+    def edit_file(self, args, save):
+        path, pid = args["path"], args.get("id") or ""
+        reason = protection(path, self.state["settings"])
+        if reason:
+            raise ValueError(reason)
+        profile = self.profile(pid) if pid else None
+        source = path
+        if profile:
+            if profile["kind"] == "stock":
+                raise ValueError("Duplicate the stock profile to edit its files")
+            candidate = mappings(profile, self.state["settings"]).get(path)
+            if not candidate or candidate["reason"]:
+                raise ValueError(candidate["reason"] if candidate else "No profile file is mapped to this path")
+            source = candidate["source"]
+            data, mode = self.profiles.read_file(profile, candidate)
+        else:
+            if self.live.kind(path) != "file":
+                raise ValueError("Choose an existing regular file")
+            self.live.check_write(path)
+            data, mode = self.current(path)
+        if data is None:
+            raise ValueError("File is missing")
+        if len(data) > EDIT_LIMIT:
+            raise ValueError("The editor supports files up to 1 MiB")
+        try:
+            original = data.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError("The editor supports UTF-8 text files") from error
+        normalized = original.replace("\r\n", "\n")
+        crlf = "\r\n" in original
+        if UNEDITABLE_TEXT.search(normalized) or (crlf and "\n" in original.replace("\r\n", "")):
+            raise ValueError("The file contains unsupported control characters or mixed line endings")
+        expected = self.record((data, mode))
+        token = digest(json.dumps([pid, path, source, expected], sort_keys=True).encode())
+        if not save:
+            return dict(id=pid, path=path, text=normalized, token=token, profile=profile["name"] if profile else "")
+        if args["token"] != token:
+            raise ValueError("The file changed after you opened it. Copy your edits, then reopen the file to review the current contents.")
+        text = args["text"]
+        if UNEDITABLE_TEXT.search(text):
+            raise ValueError("The editor supports UTF-8 text. Remove unsupported control characters before saving.")
+        if text == normalized:
+            return {"message": "File is already up to date"}
+        updated = (text.replace("\n", "\r\n") if crlf else text).encode(
+            "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8")
+        if len(updated) > EDIT_LIMIT:
+            raise ValueError("The editor supports files up to 1 MiB")
+        desired = self.store.put(updated, mode)
+        message = f"Edited {path.rsplit('/', 1)[-1]}"
+        if profile:
+            edits = self.state["file_edits"].setdefault(pid, {})
+            edits[path] = dict(source=source, object=desired)
+            self.store.commit(self.state, f"{message} · {profile['name']}")
+        else:
+            warning = self.transaction.apply(self.state, {path: (expected, desired)}, self.state.get("active"),
+                                             self.state["tracked"], self.state["owners"],
+                                             f"Before editing {path}", message)
+            if warning:
+                message += f" · {warning}"
+        return dict(message=message, refresh=True)
+
+    def backup_data(self, backup, path):
+        record = backup["entries"][path]
+        if backup["legacy"]:
+            data, mode = Tree(backup["folder"]).read(record["source"])
+            if data is None:
+                raise ValueError(f"Legacy backup file is missing: {path}")
+            return data, mode
+        return self.store.blob(record)
+
+    @staticmethod
+    def record(data):
+        return dict(hash=digest(data[0]), mode=data[1]) if data[0] is not None else None
+
+    @staticmethod
+    def switch_mode(desired, before):
+        data, mode = desired
+        return data, before["mode"] if before else 0o600 | (mode & 0o100)
+
+    def switch_source(self, pid, mode):
+        profile = self.profile(pid)
+        if mode == "stock":
+            if profile["kind"] != "stock":
+                raise ValueError("Only a stock profile has an original stock capture")
+            return profile | {"file_edits": {}}
+        return profile
+
+    def save_active_edits(self):
+        active = self.state.get("active")
+        if not active:
+            return 0
+        owned = [path for path, owner in self.state["owners"].items() if owner == active]
+        if not owned:
+            return 0
+        try:
+            profile = self.profile(active)
+            candidates = mappings(profile, self.state["settings"])
+        except (OSError, ValueError):
+            # Files from an unavailable profile cannot be attributed to its current mappings.
+            return 0
+        disabled = set(self.disabled(profile))
+        saved = 0
+        for path in owned:
+            candidate, baseline = candidates.get(path), self.state["tracked"].get(path)
+            if not baseline or not candidate or candidate["reason"] or path in disabled:
+                continue
+            try:
+                data, mode = self.current(path)
+            except (OSError, ValueError):
+                continue
+            if data is None:
+                continue
+            observed = self.record((data, mode))
+            if observed["hash"] == baseline["hash"] or observed == candidate.get("edit"):
+                continue
+            edits = self.state["file_edits"].setdefault(active, {})
+            edits[path] = dict(source=candidate["source"], object=self.store.put(data, mode))
+            saved += 1
+        return saved
+
+    def plan(self, target, pid):
+        settings = self.state["settings"]
+        backup = None
+        profile = None
+        if target == "restore":
+            backup = self.store.backup(pid)
+            candidates = {path: dict(reason=protection(path, settings), category=category(path))
+                          for path in backup["entries"]}
+        elif target in {"switch", "stock"}:
+            profile = self.switch_source(pid, target)
+            candidates = mappings(profile, settings)
+            for path in self.disabled(profile):
+                if path in candidates and not candidates[path]["reason"]:
+                    candidates[path]["reason"] = "Excluded from this profile"
+            for path in self.state["tracked"].keys() | scoped_live_files(self.live, profile["mappings"]):
+                candidates.setdefault(path, dict(reason="Outside this profile", category=category(path)))
+        else:
+            raise ValueError("Invalid preview type")
+        rows = []
+        for path, item in sorted(candidates.items()):
+            reason = item["reason"]
+            before = after = None
+            if reason:
+                status = ("Untouched" if reason == "Outside this profile" else
+                          "Blocked" if reason.startswith("Source is ") else "Protected")
+            else:
+                try:
+                    kind = self.live.kind(path)
+                    if kind not in {"file", "missing"}:
+                        raise ValueError(f"Destination is a {kind}")
+                    before = self.record(self.current(path))
+                    if backup:
+                        desired = self.backup_data(backup, path)
+                    else:
+                        desired = self.profiles.read_file(profile, item)
+                        if desired[0] is None:
+                            raise ValueError("Source file is missing")
+                        desired = self.switch_mode(desired, before)
+                    after = self.record(desired)
+                    if before == after:
+                        status = "Unchanged"
+                    else:
+                        self.live.check_write(path)
+                        if after is None:
+                            status = "Remove"
+                            reason = "This file was absent when the backup was created"
+                        elif before is None:
+                            status = "Create"
+                        elif before == self.state["tracked"].get(path):
+                            status = "Modify"
+                        else:
+                            status = "Conflict"
+                            reason = "Existing local content. Select to explicitly replace it."
+                except (OSError, ValueError, KeyError) as error:
+                    status, reason = "Blocked", str(error)
+            rows.append(dict(path=path, category=item["category"], status=status, reason=reason,
+                             before=before, after=after, selectable=status in {"Create", "Modify", "Conflict", "Remove"},
+                             selected=status in {"Create", "Modify"}))
+        token = digest(json.dumps(rows, sort_keys=True).encode())
+        return dict(mode=target, id=pid, name=(profile or backup)["name"], files=rows, token=token)
+
+    def apply(self, args):
+        plan = self.plan(args["mode"], args["id"])
+        if plan["token"] != args["token"]:
+            raise ValueError("The filesystem or profile changed. Open a fresh preview before applying.")
+        return self.apply_plan(plan, args["paths"])
+
+    def switch(self, pid):
+        plan = self.plan("switch", pid)
+        paths = [row["path"] for row in plan["files"] if row["status"] in {"Create", "Modify", "Conflict"}]
+        blocked = [row for row in plan["files"] if row["status"] == "Blocked"]
+        if not paths and not any(row["status"] == "Unchanged" for row in plan["files"]):
+            if blocked:
+                first = blocked[0]
+                raise ValueError(f"No eligible files to apply. {first['path']}: {first['reason']}")
+            raise ValueError("The profile has no eligible files to apply")
+        result = self.apply_plan(plan, paths)
+        if blocked:
+            result["message"] += f" · {file_count(len(blocked))} skipped"
+        return result
+
+    def apply_plan(self, plan, paths):
+        target = plan["mode"]
+        backup = self.store.backup(plan["id"]) if target == "restore" else None
+        profile = self.switch_source(plan["id"], target) if not backup else None
+        candidates = mappings(profile, self.state["settings"]) if profile else {}
+        selection = set(paths)
+        writes = {}
+        tracked = dict(self.state["tracked"])
+        owners = dict(self.state["owners"])
+        for row in plan["files"]:
+            path = row["path"]
+            if path in selection:
+                if not row["selectable"]:
+                    raise ValueError(f"Cannot change {path}")
+                desired = self.backup_data(backup, path) if backup else self.profiles.read_file(profile, candidates[path])
+                if not backup:
+                    desired = self.switch_mode(desired, row["before"])
+                if self.record(desired) != row["after"]:
+                    raise ValueError(f"Source changed after preview: {path}")
+                writes[path] = row["before"], self.store.put(*desired)
+            if row["status"] == "Unchanged" or path in writes:
+                if backup:
+                    prior = (backup.get("tracked") or {}).get(path)
+                    if prior and row["after"]:
+                        # A snapshot can contain edits made after this file was applied.
+                        tracked[path] = prior
+                        if path in (backup.get("owners") or {}):
+                            owners[path] = backup["owners"][path]
+                        else:
+                            owners.pop(path, None)
+                    else:
+                        tracked.pop(path, None)
+                        owners.pop(path, None)
+                elif row["after"]:
+                    tracked[path] = row["after"]
+                    owners[path] = plan["id"]
+        if selection != set(writes):
+            raise ValueError("The selection contains an invalid path")
+        if not writes and (backup or not any(row["status"] == "Unchanged" for row in plan["files"])):
+            raise ValueError("Select at least one file to change")
+        new_active = plan["id"] if not backup else self.state.get("active")
+        if backup and backup.get("automatic"):
+            pending = any(row["before"] != row["after"] and row["path"] not in writes
+                          or row["status"] in {"Blocked", "Protected"} for row in plan["files"])
+            if not pending:
+                new_active = backup.get("active")
+        saved = self.save_active_edits() if new_active != self.state.get("active") or target == "stock" else 0
+        restoring = bool(backup) or target == "stock"
+        if writes:
+            verb = "Restored" if restoring else "Applied"
+            message = f"{verb} {file_count(len(writes))} · {plan['name']}"
+            warning = self.transaction.apply(self.state, writes, new_active, tracked, owners,
+                                             f"Before {'restoring' if restoring else 'applying'} {plan['name']}", message)
+            if warning:
+                message += f" · {warning}"
+        else:
+            message = f"Selected {plan['name']}"
+            self.state.update(active=new_active, tracked=tracked, owners=owners)
+            self.store.commit(self.state, message)
+        if saved:
+            message += f" · Saved edits to {file_count(saved)}"
+        return dict(message=message, refresh=True)
+
+    def command(self, action, args):
+        self.transaction.recover()
+        self.state = self.store.state()
+        if action == "overview":
+            return self.index() | {"system": platform()}
+        if action == "home-usage":
+            return self.home_usage()
+        if action == "configs":
+            return {"id": args.get("id") or "", "files": self.config(args.get("id"))}
+        if action in {"edit-file", "save-file"}:
+            return self.edit_file(args, save=action == "save-file")
+        if action in {"plugin-list", "plugin-plan", "plugin-apply"}:
+            return self.plugin_action(action, args)
+        if action == "preview":
+            return self.plan(args["mode"], args["id"])
+        if action == "switch":
+            return self.switch(args["id"])
+        if action == "apply":
+            return self.apply(args)
+        if action == "compare":
+            left, right = (self.profile(args[k]) for k in ("left", "right"))
+            lmap, rmap = (mappings(p, self.state["settings"]) for p in (left, right))
+            rows = []
+            for path in sorted(lmap.keys() | rmap.keys()):
+                a, b = (self.record(self.profiles.read_file(p, m[path])) if path in m else None
+                        for p, m in ((left, lmap), (right, rmap)))
+                status = "Unchanged" if a == b else ("Only right" if a is None else "Only left" if b is None else "Differs")
+                rows.append(dict(path=path, status=status, category=category(path), reason=""))
+            return {"files": rows, "left": left["id"], "right": right["id"]}
+        if action == "diff":
+            path = args["path"]
+            left_profile = self.profile(args["left"]) if args.get("left") else None
+            left = self.source_data(left_profile, path)[0] if left_profile else self.current(path)[0]
+            left_label, right_label = left_profile["name"] if left_profile else "Live", "File contents"
+            if args.get("mode") == "restore":
+                backup = self.store.backup(args["id"])
+                right = self.backup_data(backup, path)[0]
+                right_label = backup["name"]
+            elif args.get("id"):
+                profile = self.switch_source(args["id"], args.get("mode"))
+                right = self.source_data(profile, path)[0]
+                right_label = f"Original {profile['name']}" if args.get("mode") == "stock" else profile["name"]
+            else:
+                right = left
+                left = None
+                left_label = ""
+            return fdiff(left, right) | {"leftLabel": left_label, "rightLabel": right_label, "path": path,
+                                         "single": not left_label}
+        if action == "details":
+            profile = self.profile(args["id"])
+            suggestions = []
+            if profile["kind"] != "stock":
+                for rule in discover(Tree(profile["folder"])):
+                    if rule in profile["mappings"]:
+                        continue
+                    try:
+                        mappings(profile | {"mappings": [*profile["mappings"], rule]}, self.state["settings"])
+                    except (OSError, ValueError):
+                        continue
+                    suggestions.append(rule)
+            return {"id": profile["id"], "mappings": profile["mappings"], "folder": profile["folder"],
+                    "suggestions": suggestions}
+        return self.mutate(action, args)
+
+    def mutate(self, action, args):
+        state = self.state
+        pid = args.get("id")
+        item = self.profile(pid) if pid and action in {"rename", "delete", "duplicate", "export",
+                                                       "mapping", "unmap", "attach", "enabled", "default"} else None
+        if action in {"create", "stock", "folder", "git"}:
+            if action == "stock" and any(p["kind"] == "stock" and not p["caution"]
+                                         for p in self.profiles.all(state).values()):
+                raise ValueError("A complete stock capture already exists")
+            name = args["name"]
+            description = args.get("description", "")
+            auto_map = state["settings"].get("autoMap", True)
+            if action == "git":
+                if args.get("discoverMappings") is True:
+                    auto_map = True
+                pid = self.profiles.clone(args["source"], name, description, auto_map=auto_map)
+            else:
+                source = Path(args["source"]).expanduser() if action == "folder" else (
+                    self.live.root if args.get("capture") or action == "stock" else None)
+                if source and (not source.is_dir() or source.is_symlink()):
+                    raise ValueError("Choose a readable, regular folder")
+                pid = self.profiles.create(name, description, source, str(source) if action == "folder" else None,
+                                           live=action in {"create", "stock"}, stock=action == "stock", auto_map=auto_map)
+            message = f"Saved profile · {name.strip()}"
+        elif action in {"duplicate", "export"}:
+            with TemporaryDirectory(prefix=".package-", dir=self.store.root) as temp:
+                folder = Path(args["destination"]).expanduser() if action == "export" else Path(temp) / "profile"
+                self.profiles.package(item, folder, state, include_protected=action == "duplicate")
+                if action == "duplicate":
+                    pid = self.profiles.create(args["name"], item["description"], folder, f"Copy of {item['name']}")
+                    state["overrides"].setdefault(pid, {})["kind"] = "custom"
+                    message = f"Duplicated {item['name']}"
+                else:
+                    message = f"Exported {item['name']}"
+        elif action == "recoverProfile":
+            if pid not in state["hidden"]:
+                raise ValueError("Profile is already visible")
+            state["hidden"].remove(pid)
+            message = "Restored profile to the library"
+        elif action in {"rename", "delete", "mapping", "unmap", "attach", "enabled"}:
+            if item["kind"] == "stock" and action in {"delete", "mapping", "unmap", "attach"}:
+                raise ValueError("Stock captures are immutable. Duplicate one to edit its mappings.")
+            overrides = state["overrides"].setdefault(pid, {})
+            if action == "delete":
+                if pid == state.get("active"):
+                    raise ValueError("Switch to another profile before removing the active profile")
+                state["hidden"].append(pid)
+                if state["settings"].get("default") == pid:
+                    state["settings"].pop("default")
+                message = f"Removed {item['name']} from the library"
+            elif action == "rename":
+                name = args["name"].strip()
+                if not name:
+                    raise ValueError("Enter a profile name")
+                overrides.update(name=name, description=args.get("description", "").strip())
+                message = f"Updated profile · {name}"
+            elif action == "enabled":
+                path = args["path"]
+                if path not in mappings(item, state["settings"]):
+                    raise ValueError("This file has no mapping in the profile")
+                disabled = set(self.disabled(item))
+                if args["enabled"]:
+                    disabled.discard(path)
+                else:
+                    disabled.add(path)
+                state["disabled"][pid] = sorted(disabled)
+                message = f"Updated inclusion · {path}"
+            else:
+                rules = list(item["mappings"])
+                attached = None
+                if action == "mapping":
+                    rule = dict(source=args["source"].strip(), destination=args["destination"].strip())
+                    if Tree(item["folder"]).kind(rule["source"]) not in {"file", "directory"}:
+                        raise ValueError("Choose an existing regular file or directory")
+                    rules.append(rule)
+                elif action == "attach":
+                    if item["legacy"]:
+                        raise ValueError("Duplicate the legacy profile before capturing files into it")
+                    path = args["source"].strip()
+                    reason = protection(path, state["settings"])
+                    if reason:
+                        raise ValueError(reason)
+                    data, mode = self.current(path)
+                    if data is None:
+                        raise ValueError(f"Live file does not exist: {path}")
+                    if path in mappings(item, state["settings"]):
+                        raise ValueError("A mapping already covers this file")
+                    attached = ".captures/" + uuid4().hex[:12]
+                    Tree(item["folder"]).write(attached, data, mode)
+                    rules.append(dict(source=attached, destination=path))
+                else:
+                    rules.pop(args["index"])
+                try:
+                    mapped = mappings(item | {"mappings": rules}, state["settings"])
+                except Exception:
+                    if attached:
+                        Tree(item["folder"]).write(attached, None)
+                    raise
+                overrides["mappings"] = rules
+                if pid in state["file_edits"]:
+                    state["file_edits"][pid] = {
+                        path: edit for path, edit in state["file_edits"][pid].items()
+                        if path in mapped and mapped[path]["source"] == edit["source"]
+                    }
+                message = f"Updated mappings · {item['name']}"
+        elif action == "backup":
+            name = args["name"].strip() or "Manual backup"
+            scope = args.get("profile")
+            if scope == "@live" or (not scope and state["settings"].get("backupScope") == "live"):
+                pid = None
+            else:
+                pid = scope or state.get("active")
+            entries = {}
+            for row in self.config(pid):
+                if row["reason"] or not row["included"] or row["status"] == "Unavailable":
+                    continue
+                if pid and not row["source"]:
+                    continue
+                data = self.live.read(row["path"])
+                entries[row["path"]] = self.store.put(*data)
+            if not entries:
+                raise ValueError("No eligible configurations to back up")
+            self.store.snapshot(name, entries, state.get("active"), state["tracked"], state["owners"])
+            message = f"Created {name} · {file_count(len(entries))}"
+            pid = None
+        elif action in {"verify", "deleteBackup"}:
+            backup = self.store.backup(pid)
+            if action == "verify":
+                for path in backup["entries"]:
+                    self.backup_data(backup, path)
+                return {"message": f"{'Read' if backup['legacy'] else 'Verified'} {len(backup['entries'])} entries"}
+            self.store.delete_backup(pid)
+            message, pid = "Deleted backup", None
+        elif action in {"settings", "default", "protect"}:
+            if action == "settings":
+                keys = ("theme", "accent", "density", "animations", "exportFolder", "capture", "backupScope", "autoMap")
+                values = {key: args[key] for key in keys if key in args}
+                if values.get("accent") and not re.fullmatch(r"#[0-9a-fA-F]{6}", values["accent"]):
+                    raise ValueError("Enter an accent in #RRGGBB format or leave it blank")
+                state["settings"].update(values)
+                if "default" in args:
+                    if args["default"]:
+                        self.profile(args["default"])
+                    state["settings"]["default"] = args["default"]
+                if "exclusions" in args:
+                    rules = sorted(set(line.strip() for line in args["exclusions"].splitlines() if line.strip()))
+                    for rule in rules:
+                        if not allowed(rule) and not directory_scope(rule):
+                            raise ValueError(f"Invalid exclusion: {rule}")
+                    state["settings"]["exclusions"] = rules
+            elif action == "default":
+                state["settings"]["default"] = pid
+            else:
+                path = args["path"]
+                if not allowed(path):
+                    raise ValueError("Invalid protection path")
+                exclusions = set(state["settings"].get("exclusions", []))
+                exclusions.add(path)
+                state["settings"]["exclusions"] = sorted(exclusions)
+            message = "Saved preferences"
+        else:
+            raise ValueError(f"Unknown command: {action}")
+        self.store.commit(state, message)
+        return dict(message=message, refresh=True, id=pid)
+
+
+def main():
+    try:
+        action = sys.argv[1] if len(sys.argv) > 1 else "overview"
+        if action == "--json":
+            action = "overview"
+        args = json.load(sys.stdin) if "--stdin" in sys.argv else {}
+        home = Path(os.environ.get("DOT_MANAGER_HOME", Path.home())).resolve(strict=True)
+        data = Path(os.environ.get("DOT_MANAGER_DATA", Path(os.environ.get(
+            "XDG_DATA_HOME", Path.home() / ".local/share")) / "dot-file-manager")).absolute()
+        storage = Storage(data, legacy_roots(data))
+        with (data / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = Engine(storage, home).command(action, args)
+        print(json.dumps({"ok": True, **result}, ensure_ascii=True))
+    except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=True))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

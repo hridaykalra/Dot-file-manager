@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$root/build/packages"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+cp "$root/pkgbuild/PKGBUILD" "$scratch/"
+cd "$scratch"
+export DOT_MANAGER_PROJECT="$root"
+export BUILDDIR="$scratch" SRCDEST="$scratch" LOGDEST="$scratch" PKGDEST="$root/build/packages"
+makepkg --force "$@"

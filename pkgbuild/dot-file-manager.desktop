@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Dot File Manager
+Comment=Manage desktop configuration profiles and backups
+Exec=dot-file-manager open
+Icon=dot-file-manager
+Terminal=false
+Categories=Settings;
+Keywords=Omarchy;Hyprland;Dotfiles;Profiles;Backups;
+StartupNotify=true

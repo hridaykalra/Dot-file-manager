@@ -1,0 +1,32 @@
+pkgname=dot-file-manager
+pkgver=1.1.0
+pkgrel=1
+pkgdesc='Native Omarchy desktop profile and backup manager'
+arch=('x86_64' 'aarch64')
+license=('LicenseRef-Unspecified')
+depends=('qt6-base' 'qt6-declarative' 'python')
+optdepends=('git: import Git profiles' 'qt6-wayland: launch on Wayland'
+            'xdg-desktop-portal: native folder chooser')
+makedepends=('gcc' 'make')
+options=('!debug')
+
+build() {
+    cd "$DOT_MANAGER_PROJECT"
+    ./bin/build
+}
+
+package() {
+    cd "$DOT_MANAGER_PROJECT"
+    install -Dm755 build/dot-file-manager "$pkgdir/usr/bin/dot-file-manager"
+    for module in engine files plugins profiles resources storage transactions; do
+        install -Dm644 "app/$module.py" "$pkgdir/usr/share/dot-file-manager/app/$module.py"
+    done
+    install -Dm644 pkgbuild/dot-file-manager.desktop "$pkgdir/usr/share/applications/dot-file-manager.desktop"
+    install -Dm644 pkgbuild/dot-file-manager.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dot-file-manager.svg"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/dot-file-manager/README.md"
+    for doc in CHANGELOG.md CONTRIBUTING.md SECURITY.md LICENSE; do
+        install -Dm644 "$doc" "$pkgdir/usr/share/doc/dot-file-manager/$doc"
+    done
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 docs/overview.png "$pkgdir/usr/share/doc/dot-file-manager/docs/overview.png"
+}

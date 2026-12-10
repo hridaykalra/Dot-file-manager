@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$root/build"
+cd "$root/build"
+qmake6 "$root/dot-file-manager.pro"
+make -j"${DOT_MANAGER_JOBS:-2}"

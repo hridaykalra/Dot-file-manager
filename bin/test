@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+python3 -m unittest discover -s "$root/tests" -v
+"$root/bin/build"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+export DOT_MANAGER_HOME="$scratch/home" DOT_MANAGER_DATA="$scratch/data" DOT_MANAGER_LEGACY=
+export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1
+export DOT_MANAGER_THEME_DIR="$scratch/theme"
+mkdir -p "$DOT_MANAGER_HOME/.config/hypr" "$DOT_MANAGER_HOME/.config/foot" "$scratch/stock/hypr" "$scratch/import/fastfetch" "$scratch/import/hypr" "$scratch/shots"
+mkdir -p "$scratch/direct/fastfetch"
+printf 'return { gaps_in = 5 }\n' > "$DOT_MANAGER_HOME/.config/hypr/desktop.lua"
+printf 'return { scale = 1.0 }\n' > "$DOT_MANAGER_HOME/.config/hypr/monitors.lua"
+printf 'font=monospace:size=11\n' > "$DOT_MANAGER_HOME/.config/foot/foot.ini"
+printf 'return { gaps_in = 5 }\n' > "$scratch/stock/hypr/desktop.lua"
+printf 'return { gaps_in = 9 }\n' > "$scratch/import/hypr/desktop.lua"
+printf '{ "display": { "separator": " · " } }\n' > "$scratch/import/fastfetch/config.jsonc"
+printf '{ "display": { "separator": " | " } }\n' > "$scratch/direct/fastfetch/config.jsonc"
+python3 - "$root/launch" "$scratch" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+launch, scratch = sys.argv[1], Path(sys.argv[2])
+
+
+def command(action, **args):
+    return json.loads(subprocess.check_output([launch, action, "--stdin"], input=json.dumps(args).encode()))
+
+
+base = command("stock", name="Daybreak", description="A tidy desktop with compact spacing.")["id"]
+preset = command("preview", id=base, mode="switch")
+command("apply", id=base, mode="switch", token=preset["token"], paths=[])
+command("backup", name="Baseline for Daybreak", profile="@live")
+home = Path(os.environ["DOT_MANAGER_HOME"])
+(home / ".config/hypr/desktop.lua").write_text("return { gaps_in = 6 }\n")
+target = command("folder", name="Night Orbit", description="Larger gaps and a quieter system summary.",
+                 source=str(scratch / "import"))["id"]
+shell = scratch / "direct" / "omarchy"
+for component, kind in (("smoke.provider", "menu"), ("smoke.widget", "bar-widget")):
+    folder = shell / "plugins" / component
+    folder.mkdir(parents=True)
+    manifest = {"id": component, "name": component, "kinds": [kind], "schemaVersion": 1}
+    if kind == "bar-widget":
+        manifest["requiresPlugins"] = ["smoke.provider"]
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+(shell / "shell.json").write_text(json.dumps({"version": 1, "plugins": [{"id": "smoke.provider"}],
+                                            "bar": {"layout": {"left": [{"id": "smoke.widget"}]}}}))
+direct = command("folder", name="Clean Switch", source=str(scratch / "direct"))["id"]
+env = os.environ | {"DOT_MANAGER_SMOKE_PROFILE": target, "DOT_MANAGER_SMOKE_DIRECT_PROFILE": direct,
+                    "DOT_MANAGER_SMOKE_RETURN_PROFILE": base, "DOT_MANAGER_SMOKE_PLUGINS": "1"}
+subprocess.run([launch, "--smoke", str(scratch / "shots")], env=env, check=True)
+assert (home / ".config/fastfetch/config.jsonc").read_text() == '{ "display": { "separator": " | " } }\n'
+assert (home / ".config/hypr/desktop.lua").read_text() == "return { gaps_in = 7 }\n"
+assert (home / ".config/hypr/monitors.lua").read_text() == "return { scale = 1.0 }\n"
+assert (home / ".config/foot/foot.ini").read_text() == "font=monospace:size=11\n"
+assert command("overview")["active"] == base
+components = command("plugin-list", id=direct)["rows"]
+assert {row["id"] for row in components if row["enabled"] and row["id"].startswith("smoke.")} == {
+    "smoke.widget", "smoke.provider",
+}
+backup = next(b for b in command("overview")["backups"] if b["name"] == "Before editing .config/hypr/desktop.lua")
+command("verify", id=backup["id"])
+plan = command("preview", id=backup["id"], mode="restore")
+assert plan["files"][0]["status"] == "Modify"
+PY
+if [ "$#" -gt 0 ]; then
+    mkdir -p "$1"
+    cp "$scratch/shots/"*.png "$1/"
+fi

@@ -1,0 +1,27 @@
+<RCC><qresource prefix="/">
+  <file>UiButton.qml</file>
+  <file>BackupPage.qml</file>
+  <file>Badge.qml</file>
+  <file>ConfigPage.qml</file>
+  <file>ConfigEditor.qml</file>
+  <file>Dashboard.qml</file>
+  <file>WorkspaceArtwork.qml</file>
+  <file>DiffPane.qml</file>
+  <file>Editor.qml</file>
+  <file>Field.qml</file>
+  <file>Heading.qml</file>
+  <file>Icon.qml</file>
+  <file>Inspector.qml</file>
+  <file>Main.qml</file>
+  <file>Mark.qml</file>
+  <file>Metric.qml</file>
+  <file>AppStyle.qml</file>
+  <file>Panel.qml</file>
+  <file>Picker.qml</file>
+  <file>Toggle.qml</file>
+  <file>ProfilePage.qml</file>
+  <file>PluginDialog.qml</file>
+  <file>SettingsPage.qml</file>
+  <file>Txt.qml</file>
+  <file>qmldir</file>
+</qresource></RCC>

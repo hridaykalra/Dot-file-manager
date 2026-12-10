@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+for tool in makepkg pacman qmake6 make g++ python3; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "Missing $tool. Install the Arch prerequisites listed in README.md." >&2
+        exit 1
+    fi
+done
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+"$root/bin/package" --install "$@"
