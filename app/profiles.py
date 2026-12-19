@@ -9,13 +9,14 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from desktop import classify, directories, theme_files
 from files import Tree, parts, sync_dir
 from storage import now, read_json, write_json
 
 ROOTS = (
     "hypr", "foot", "fastfetch", "omarchy", "quickshell", "waybar", "mako", "swaync",
     "kitty", "alacritty", "ghostty", "fish", "btop", "nvim", "tmux", "rofi", "wofi",
-    "gtk-3.0", "gtk-4.0", "lazygit", "mpv", "starship.toml",
+    "gtk-3.0", "gtk-4.0", "lazygit", "mpv", "starship.toml", "micro", "thunar", "zed",
 )
 HELPER_ROOTS = ("denon-agent-usage", "omarchy-glass", "omarchy-recess", "touchpad-control")
 PROTECTED = (
@@ -125,6 +126,30 @@ def discover(tree, live=False):
                 continue
             if tree.kind(source) == "directory":
                 candidates[destination] = source
+        nested = {}
+        entry_names = ("hyprland.lua", "hyprland.conf")
+        for folder in directories(tree):
+            if not folder:
+                continue
+            leaf = folder.split("/")[-1].lower()
+            if leaf == "hypr" and any(tree.kind(f"{folder}/{name}") == "file" for name in entry_names):
+                choices = nested.setdefault(".config/hypr", [])
+                if folder not in choices:
+                    choices.append(folder)
+            if leaf not in {".config", "config", "dot_config"}:
+                continue
+            for root in ROOTS:
+                path = f"{folder}/{root}"
+                if tree.kind(path) in {"directory", "file"}:
+                    choices = nested.setdefault(f".config/{root}", [])
+                    if path not in choices:
+                        choices.append(path)
+        for destination, sources in nested.items():
+            if len(sources) == 1:
+                candidates.setdefault(destination, sources[0])
+        for name in entry_names:
+            if ".config/hypr" not in candidates and tree.kind(name) == "file" and tree.kind("colors.toml") != "file":
+                candidates[f".config/hypr/{name}"] = name
     return [{"source": source, "destination": dest} for dest, source in candidates.items()]
 
 
@@ -229,6 +254,7 @@ class Profiles:
                     item = record | state["overrides"].get(pid, {})
                     found[pid] = dict(item, id=pid, folder=str(folder / repo), legacy=root != self.storage.root,
                                       kind=item.get("kind", "imported"),
+                                      original_name=record["name"],
                                       description=item.get("description", ""), created=record.get("created", ""),
                                       source=record.get("url", "Local configuration"), caution=caution,
                                       file_edits=state["file_edits"].get(pid, {}),
@@ -295,6 +321,8 @@ class Profiles:
                     profile["mappings"] = discover(dest, live=True)
                 elif portable is None and auto_map:
                     profile["mappings"] = discover(dest)
+                    if classify(dest, profile["mappings"], profile["url"])[0] == "omarchy-theme":
+                        profile["mappings"] = []
                 mappings(profile | {"folder": str(repo)}, {})
             write_json(folder / "profile.json", profile)
             folder.rename(base / pid)
@@ -335,7 +363,12 @@ class Profiles:
             (folder / "files").mkdir(mode=0o700)
             out = Tree(folder / "files")
             manifest = []
-            for path, item in mappings(profile, state["settings"]).items():
+            tree = Tree(profile["folder"])
+            kind, detail = classify(tree, profile["mappings"], profile["source"])
+            if kind == "omarchy-theme":
+                for path, source in theme_files(tree, detail).items():
+                    out.write(path, *tree.read(source))
+            for path, item in ({} if kind == "omarchy-theme" else mappings(profile, state["settings"])).items():
                 if item["reason"] and not (include_protected and allowed(path)):
                     continue
                 data, mode = self.read_file(profile, item)

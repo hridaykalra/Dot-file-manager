@@ -33,7 +33,7 @@ ApplicationWindow {
     property var activity: overview.activity || []
     property var settings: overview.settings || ({})
     property var system: overview.system || ({})
-    property var active: profiles.find(p => p.active) || null
+    property var active: profiles.find(p => p.id === overview.active) || null
     property string profileId: ""
     property var profile: profiles.find(p => p.id === profileId) || null
     property string configId: ""
@@ -55,7 +55,8 @@ ApplicationWindow {
         {name: qsTr("Backups"), icon: "backup"},
         {name: qsTr("Settings"), icon: "settings"}
     ]
-    readonly property string systemLabel: system.omarchy ? "Omarchy " + system.omarchy : (system.desktop || qsTr("Linux"))
+    readonly property string systemLabel: system.isOmarchy ? ("Omarchy " + (system.omarchy || "")).trim()
+                                                           : (system.desktop || qsTr("Linux"))
 
     function humanDate(value, time) {
         if (!value) return qsTr("Unknown date")
@@ -75,6 +76,17 @@ ApplicationWindow {
     function kindLabel(kind) {
         return kind === "stock" ? qsTr("Stock") : kind === "imported" ? qsTr("Imported") :
                kind === "invalid" ? qsTr("Unavailable") : qsTr("Custom")
+    }
+    function contentLabel(profile) {
+        switch (profile?.content) {
+        case "omarchy-theme": return qsTr("Omarchy theme")
+        case "omarchy-dotfiles": return qsTr("Omarchy dotfiles")
+        case "hyprland": return qsTr("Hyprland dotfiles")
+        case "desktop-shell": return qsTr("Desktop shell")
+        case "application": return qsTr("App configuration")
+        case "theme-collection": return qsTr("Theme collection")
+        default: return kindLabel(profile?.kind)
+        }
     }
     function statusInk(status) {
         if (["Create", "Present", "Unchanged"].includes(status)) return AppStyle.good
@@ -115,12 +127,18 @@ ApplicationWindow {
     }
     function switchProfile(pid) {
         if (!pid || backend.busy) return
+        const target = profiles.find(p => p.id === pid)
+        if (!target?.ready) {
+            errorText = target?.caution || qsTr("This profile has no eligible configuration.")
+            errorDialog.open()
+            return
+        }
         if (page === 1 && profileId !== pid) {
             profileId = pid
             profileDetails = ({})
             refreshView = true
         }
-        backend.run("switch", {id: pid})
+        preview("switch", pid)
     }
     function diff(path, mode, pid, left) {
         backend.run("diff", {path: path, mode: mode || "", id: pid || "", left: left || ""})

@@ -11,13 +11,14 @@ import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from desktop import Desktop, STANDALONE, THEMES, classify, omarchy_entrypoint, palette, theme_files, theme_slug
 from files import Tree, digest, parts
 from plugins import (BUILTIN_ROOT, PLUGIN_ROOT, SHELL_PATH, ShellComponents, bundled_manifests,
                      installed_manifests)
 from profiles import Profiles, PROTECTED, allowed, category, directory_scope, discover, mappings, protection, scoped_live_files
 from resources import desktop_memory, mapped_storage
 from storage import Storage
-from transactions import Transactions
+from transactions import Transactions, destination_issue
 
 EDIT_LIMIT = 1024 * 1024
 UNEDITABLE_TEXT = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]")
@@ -28,17 +29,6 @@ def legacy_roots(data):
         return [Path(path) for path in os.environ["DOT_MANAGER_LEGACY"].split(os.pathsep) if path]
     return [data.parent / "omarchy-dotfiles-manager", Path.home() / ".local/share/omarchy-dotfiles-manager",
             Path(__file__).resolve().parent.parent, Path.home() / "Projects/Dot file manager"]
-
-
-def platform():
-    version = ""
-    try:
-        result = subprocess.run(["pacman", "-Q", "omarchy"], capture_output=True, text=True, timeout=3)
-        if result.returncode == 0:
-            version = result.stdout.strip().split(maxsplit=1)[1]
-    except (OSError, subprocess.SubprocessError, IndexError):
-        pass
-    return dict(omarchy=version, desktop=os.environ.get("XDG_CURRENT_DESKTOP", "Linux"))
 
 
 def file_count(count):
@@ -75,7 +65,8 @@ class Engine:
     def __init__(self, storage, home):
         self.store = storage
         self.profiles = Profiles(storage)
-        self.transaction = Transactions(storage, home)
+        self.desktop = Desktop(home)
+        self.transaction = Transactions(storage, home, self.desktop)
         self.live = self.transaction.live
 
     def profile(self, pid):
@@ -92,17 +83,42 @@ class Engine:
         active_id = self.state.get("active")
         for item in profiles.values():
             caution = item["caution"]
-            count = 0
+            count, ready, installed, theme_active = 0, False, False, False
+            content = ""
             if item["kind"] != "invalid":
                 try:
-                    disabled = self.disabled(item)
-                    count = sum(not info["reason"] and path not in disabled
-                                for path, info in mappings(item, self.state["settings"]).items())
+                    content, detail = self.content(item)
+                    if content == "omarchy-theme":
+                        plan = self.plan("switch", item["id"], profile=item, content=(content, detail))
+                        count = sum(row["status"] not in {"Blocked", "Protected"} for row in plan["files"])
+                        caution = plan["issue"] or plan["notice"]
+                        ready = not plan["issue"]
+                        slug = plan["theme"]["slug"]
+                        installed = self.live.kind(f"{THEMES}/{slug}/colors.toml") == "file"
+                        theme_active = installed and self.desktop.current_theme() == slug
+                    else:
+                        candidates, caution = self.switch_candidates(item, content, detail)
+                        first_problem = ""
+                        for path, info in candidates.items():
+                            if info["reason"]:
+                                first_problem = first_problem or info["reason"]
+                                continue
+                            try:
+                                if self.live.kind(path) not in {"file", "missing"}:
+                                    raise ValueError(f"{path} needs a regular destination. Review the mapping.")
+                                self.live.check_write(path)
+                                count += 1
+                            except (OSError, ValueError) as error:
+                                first_problem = first_problem or str(error)
+                        ready = count > 0
+                        if not ready:
+                            caution = caution or first_problem or "No configuration files are mapped. Add a mapping or import a folder containing supported configuration."
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     caution = str(error)
             rows.append({k: v for k, v in item.items() if k in (
                 "id", "name", "kind", "description", "created", "source", "version", "legacy"
-            )} | dict(count=count, caution=caution, active=item["id"] == active_id,
+            )} | dict(count=count, caution=caution, ready=ready, content=content, installed=installed,
+                      active=theme_active if content == "omarchy-theme" else item["id"] == active_id,
                       default=item["id"] == self.state["settings"].get("default")))
         rows.sort(key=lambda row: (row["kind"] != "stock", row["name"].casefold(), row["id"]))
         hidden = self.profiles.all(self.state | {"hidden": []}) if self.state["hidden"] else {}
@@ -113,6 +129,76 @@ class Engine:
 
     def disabled(self, profile):
         return self.state["disabled"].get(profile["id"], profile.get("disabled", []))
+
+    def content(self, profile):
+        return classify(Tree(profile["folder"]), profile["mappings"], profile["source"])
+
+    def switch_candidates(self, profile, content, detail):
+        candidates = mappings(profile, self.state["settings"])
+        disabled = set(self.disabled(profile))
+        issue = ""
+        if content == "theme-collection":
+            issue = "Several themes were found. Import the folder containing the colors.toml you want to apply."
+        if content == "desktop-shell":
+            label = detail or "This desktop shell"
+            issue = (f"{label} requires its own shell, startup files and dependencies. "
+                     "Standalone btop and fastfetch settings can be applied here. "
+                     "Use the project's documented setup in a separate Hyprland session for the full desktop.")
+        is_omarchy = self.desktop.omarchy and (not self.desktop.isolated or bool(self.desktop.current_theme()))
+        entrypoints = {".config/hypr/hyprland.lua", ".config/hypr/hyprland.conf"}
+        entry_files = entrypoints.intersection(candidates)
+        foreign_hypr = is_omarchy and content == "hyprland" and profile["kind"] != "stock"
+        # A complete foreign compositor config can replace Omarchy's bindings, startup and shell.
+        foreign_entry = is_omarchy and profile["kind"] != "stock" and any(
+            not candidates[path]["reason"] and not omarchy_entrypoint(
+                self.profiles.read_file(profile, candidates[path])[0] or b"") for path in entry_files)
+        if foreign_entry and not issue:
+            issue = ("This Hyprland setup replaces Omarchy's compositor configuration. "
+                     "Apply standalone app settings here, or port the desktop settings to Omarchy's user overrides.")
+        for path, item in candidates.items():
+            if path in disabled:
+                item["reason"] = item["reason"] or "Excluded from this profile"
+            if content in {"desktop-shell", "theme-collection"} or foreign_entry:
+                if not path.startswith(STANDALONE):
+                    item["reason"] = item["reason"] or issue
+            elif foreign_hypr and path.startswith(".config/hypr/"):
+                item["reason"] = item["reason"] or (
+                    "This Hyprland fragment needs to be ported to Omarchy's user configuration. "
+                    "Review its settings before adding them to your Omarchy overrides.")
+            if item["reason"]:
+                continue
+            if path in entry_files and profile["kind"] != "stock":
+                other_format = next(iter(entrypoints - {path}))
+                if (self.live.kind(path) != "file" and
+                        (is_omarchy or self.live.kind(other_format) == "file")):
+                    item["reason"] = "This entry point uses a different format than the installed Hyprland configuration."
+                    continue
+            if path.startswith(".config/hypr/") and path.endswith(".conf"):
+                data, _ = self.profiles.read_file(profile, item)
+                missing = self.desktop.hypr_dependencies(data or b"")
+                if missing:
+                    item["reason"] = "Install the Hyprland configuration's missing commands: " + ", ".join(missing)
+        return candidates, issue
+
+    def theme_plan(self, profile, root):
+        tree = Tree(profile["folder"])
+        slug = theme_slug(profile["original_name"], profile["id"])
+        current = self.desktop.current_theme()
+        issue = self.desktop.theme_issue(current)
+        files = theme_files(tree, root)
+        try:
+            palette(tree, files["colors.toml"])
+        except (OSError, ValueError, KeyError) as error:
+            issue = str(error)
+        scope = f"{THEMES}/{slug}"
+        if self.live.kind(scope) == "directory":
+            unexpected = next((p for p in self.live.walk(scope, include_special=True)
+                               if p[len(scope) + 1:] not in files), None)
+            if unexpected:
+                issue = f"Move the extra file {unexpected} out of the managed theme folder and review the theme again."
+        candidates = {f"{scope}/{path}": dict(source=source, category="Omarchy theme", reason="")
+                      for path, source in files.items()}
+        return candidates, dict(slug=slug, before=current, after=slug), issue
 
     def plugin_context(self, pid):
         profile = self.profile(pid)
@@ -216,6 +302,15 @@ class Engine:
     def config(self, pid):
         if pid:
             profile = self.profile(pid)
+            content, detail = self.content(profile)
+            if content == "omarchy-theme":
+                plan = self.plan("switch", pid, profile=profile, content=(content, detail))
+                return [dict(path=row["path"], category=row["category"], source="",
+                             status=("Unavailable" if row["status"] == "Blocked" else
+                                     "Missing" if row["status"] == "Create" else
+                                     "Present" if row["before"] else row["status"]),
+                             reason=row["reason"], owner=profile["name"], included=True,
+                             editable=False, managed=True) for row in plan["files"]]
             candidates = mappings(profile, self.state["settings"])
             disabled = self.disabled(profile)
             for path in scoped_live_files(self.live, profile["mappings"]):
@@ -252,7 +347,13 @@ class Engine:
                                     included=path not in disabled, editable=editable))
         return rows
 
-    def source_data(self, profile, path):
+    def source_data(self, profile, path, comparing=False):
+        content, detail = self.content(profile)
+        if content == "omarchy-theme":
+            scope = "theme/" if comparing else f"{THEMES}/{theme_slug(profile['original_name'], profile['id'])}/"
+            tree = Tree(profile["folder"])
+            source = theme_files(tree, detail).get(path.removeprefix(scope)) if path.startswith(scope) else None
+            return tree.read(source) if source else (None, 0)
         candidate = mappings(profile, self.state["settings"]).get(path)
         if not candidate:
             return None, 0
@@ -378,22 +479,39 @@ class Engine:
             saved += 1
         return saved
 
-    def plan(self, target, pid):
+    def plan(self, target, pid, profile=None, content=None):
         settings = self.state["settings"]
         backup = None
-        profile = None
+        theme, issue, notice = None, "", ""
         if target == "restore":
             backup = self.store.backup(pid)
-            candidates = {path: dict(reason=protection(path, settings), category=category(path))
+            if "theme" in backup:
+                current = self.desktop.current_theme()
+                theme = backup["theme"] | dict(before=current, after=backup["theme"]["before"])
+                will_install = (theme["after"] == theme["slug"] and
+                                bool(backup["entries"].get(f"{THEMES}/{theme['slug']}/colors.toml")))
+                issue = self.desktop.theme_issue(current) or self.desktop.theme_issue(theme["after"], will_install)
+                notice = f"Omarchy will restore the {theme['after']} theme and refresh the desktop."
+            candidates = {path: dict(reason=destination_issue(path, settings, theme), category=category(path))
                           for path in backup["entries"]}
         elif target in {"switch", "stock"}:
-            profile = self.switch_source(pid, target)
-            candidates = mappings(profile, settings)
-            for path in self.disabled(profile):
-                if path in candidates and not candidates[path]["reason"]:
-                    candidates[path]["reason"] = "Excluded from this profile"
-            for path in self.state["tracked"].keys() | scoped_live_files(self.live, profile["mappings"]):
-                candidates.setdefault(path, dict(reason="Outside this profile", category=category(path)))
+            profile = profile or self.switch_source(pid, target)
+            layout, detail = content or self.content(profile)
+            if layout == "omarchy-theme":
+                candidates, theme, issue = self.theme_plan(profile, detail)
+                notice = ("Omarchy will generate its application configs and refresh the desktop. "
+                          "The preview lists the palette, appearance files and wallpapers that will be installed. "
+                          "Bundled Lua, terminal launch settings and scripts are omitted.")
+                for path, item in candidates.items():
+                    item["reason"] = destination_issue(path, settings, theme)
+            else:
+                candidates, notice = self.switch_candidates(profile, layout, detail)
+                if not notice and any(path.startswith(".config/hypr/") and not item["reason"]
+                                      for path, item in candidates.items()):
+                    notice = ("Hyprland will reload and check the configuration in a running session. "
+                              "Review compositor startup commands and keybindings before applying.")
+                for path in self.state["tracked"].keys() | scoped_live_files(self.live, profile["mappings"]):
+                    candidates.setdefault(path, dict(reason="Outside this profile", category=category(path)))
         else:
             raise ValueError("Invalid preview type")
         rows = []
@@ -435,9 +553,14 @@ class Engine:
                     status, reason = "Blocked", str(error)
             rows.append(dict(path=path, category=item["category"], status=status, reason=reason,
                              before=before, after=after, selectable=status in {"Create", "Modify", "Conflict", "Remove"},
-                             selected=status in {"Create", "Modify"}))
-        token = digest(json.dumps(rows, sort_keys=True).encode())
-        return dict(mode=target, id=pid, name=(profile or backup)["name"], files=rows, token=token)
+                             selected=status in {"Create", "Modify"} or (bool(theme and backup) and status == "Remove")))
+        if theme and not issue:
+            blocked = next((row for row in rows if row["status"] in {"Blocked", "Protected"}), None)
+            if blocked:
+                issue = f"{blocked['path']} cannot be changed. {blocked['reason']}"
+        token = digest(json.dumps([rows, theme, issue], sort_keys=True).encode())
+        return dict(mode=target, id=pid, name=(profile or backup)["name"], files=rows, token=token,
+                    theme=theme, issue=issue, notice=notice)
 
     def apply(self, args):
         plan = self.plan(args["mode"], args["id"])
@@ -447,6 +570,8 @@ class Engine:
 
     def switch(self, pid):
         plan = self.plan("switch", pid)
+        if plan["theme"]:
+            raise ValueError(plan["issue"] or "Open a preview and review the files before applying the theme.")
         paths = [row["path"] for row in plan["files"] if row["status"] in {"Create", "Modify", "Conflict"}]
         blocked = [row for row in plan["files"] if row["status"] == "Blocked"]
         if not paths and not any(row["status"] == "Unchanged" for row in plan["files"]):
@@ -460,11 +585,19 @@ class Engine:
         return result
 
     def apply_plan(self, plan, paths):
+        if plan["issue"]:
+            raise ValueError(plan["issue"])
         target = plan["mode"]
         backup = self.store.backup(plan["id"]) if target == "restore" else None
         profile = self.switch_source(plan["id"], target) if not backup else None
-        candidates = mappings(profile, self.state["settings"]) if profile else {}
+        theme = plan["theme"]
+        candidates = {}
+        if profile:
+            candidates = (self.theme_plan(profile, self.content(profile)[1])[0] if theme
+                          else mappings(profile, self.state["settings"]))
         selection = set(paths)
+        if theme and selection != {row["path"] for row in plan["files"] if row["selectable"]}:
+            raise ValueError("Select every change to apply or restore a complete Omarchy theme.")
         writes = {}
         tracked = dict(self.state["tracked"])
         owners = dict(self.state["owners"])
@@ -473,13 +606,16 @@ class Engine:
             if path in selection:
                 if not row["selectable"]:
                     raise ValueError(f"Cannot change {path}")
-                desired = self.backup_data(backup, path) if backup else self.profiles.read_file(profile, candidates[path])
+                if backup:
+                    desired = self.backup_data(backup, path)
+                else:
+                    desired = self.profiles.read_file(profile, candidates[path])
                 if not backup:
                     desired = self.switch_mode(desired, row["before"])
                 if self.record(desired) != row["after"]:
                     raise ValueError(f"Source changed after preview: {path}")
                 writes[path] = row["before"], self.store.put(*desired)
-            if row["status"] == "Unchanged" or path in writes:
+            if not theme and (row["status"] == "Unchanged" or path in writes):
                 if backup:
                     prior = (backup.get("tracked") or {}).get(path)
                     if prior and row["after"]:
@@ -497,6 +633,12 @@ class Engine:
                     owners[path] = plan["id"]
         if selection != set(writes):
             raise ValueError("The selection contains an invalid path")
+        if theme:
+            message = f"{'Restored' if backup else 'Applied'} Omarchy theme · {plan['name']}"
+            label = f"Before {'restoring' if backup else 'applying'} · {plan['name']}"
+            warning = self.transaction.apply(self.state, writes, self.state.get("active"), tracked, owners, label,
+                                             message, theme=theme)
+            return dict(message=" · ".join(filter(None, (message, warning))), refresh=True)
         if not writes and (backup or not any(row["status"] == "Unchanged" for row in plan["files"])):
             raise ValueError("Select at least one file to change")
         new_active = plan["id"] if not backup else self.state.get("active")
@@ -526,7 +668,7 @@ class Engine:
         self.transaction.recover()
         self.state = self.store.state()
         if action == "overview":
-            return self.index() | {"system": platform()}
+            return self.index() | {"system": self.desktop.info()}
         if action == "home-usage":
             return self.home_usage()
         if action == "configs":
@@ -543,18 +685,29 @@ class Engine:
             return self.apply(args)
         if action == "compare":
             left, right = (self.profile(args[k]) for k in ("left", "right"))
-            lmap, rmap = (mappings(p, self.state["settings"]) for p in (left, right))
+            lclass, rclass = self.content(left), self.content(right)
+            if lclass[0] == rclass[0] == "omarchy-theme":
+                lmap, rmap = (
+                    {"theme/" + path: dict(source=source) for path, source in
+                     theme_files(Tree(profile["folder"]), kind[1]).items()}
+                    for profile, kind in ((left, lclass), (right, rclass))
+                )
+            elif "omarchy-theme" in {lclass[0], rclass[0]}:
+                raise ValueError("Choose two Omarchy themes to compare their palettes and assets.")
+            else:
+                lmap, rmap = (mappings(p, self.state["settings"]) for p in (left, right))
             rows = []
             for path in sorted(lmap.keys() | rmap.keys()):
                 a, b = (self.record(self.profiles.read_file(p, m[path])) if path in m else None
                         for p, m in ((left, lmap), (right, rmap)))
                 status = "Unchanged" if a == b else ("Only right" if a is None else "Only left" if b is None else "Differs")
-                rows.append(dict(path=path, status=status, category=category(path), reason=""))
+                rows.append(dict(path=path, status=status,
+                                 category="Omarchy theme" if lclass[0] == "omarchy-theme" else category(path), reason=""))
             return {"files": rows, "left": left["id"], "right": right["id"]}
         if action == "diff":
             path = args["path"]
             left_profile = self.profile(args["left"]) if args.get("left") else None
-            left = self.source_data(left_profile, path)[0] if left_profile else self.current(path)[0]
+            left = self.source_data(left_profile, path, comparing=True)[0] if left_profile else self.current(path)[0]
             left_label, right_label = left_profile["name"] if left_profile else "Live", "File contents"
             if args.get("mode") == "restore":
                 backup = self.store.backup(args["id"])
@@ -562,7 +715,7 @@ class Engine:
                 right_label = backup["name"]
             elif args.get("id"):
                 profile = self.switch_source(args["id"], args.get("mode"))
-                right = self.source_data(profile, path)[0]
+                right = self.source_data(profile, path, comparing=bool(left_profile))[0]
                 right_label = f"Original {profile['name']}" if args.get("mode") == "stock" else profile["name"]
             else:
                 right = left
@@ -573,7 +726,8 @@ class Engine:
         if action == "details":
             profile = self.profile(args["id"])
             suggestions = []
-            if profile["kind"] != "stock":
+            is_theme = self.content(profile)[0] == "omarchy-theme"
+            if profile["kind"] != "stock" and not is_theme:
                 for rule in discover(Tree(profile["folder"])):
                     if rule in profile["mappings"]:
                         continue
@@ -582,7 +736,7 @@ class Engine:
                     except (OSError, ValueError):
                         continue
                     suggestions.append(rule)
-            return {"id": profile["id"], "mappings": profile["mappings"], "folder": profile["folder"],
+            return {"id": profile["id"], "mappings": [] if is_theme else profile["mappings"], "folder": profile["folder"],
                     "suggestions": suggestions}
         return self.mutate(action, args)
 

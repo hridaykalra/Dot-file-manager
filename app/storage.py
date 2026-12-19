@@ -80,12 +80,14 @@ class Storage:
             raise ValueError(f"Invalid mode for backup object: {key}")
         return data, mode
 
-    def snapshot(self, label, entries, active=None, tracked=None, owners=None, automatic=False):
+    def snapshot(self, label, entries, active=None, tracked=None, owners=None, automatic=False, theme=None):
         sid = uuid4().hex[:12]
         meta = dict(id=sid, name=label, created=now(), entries=entries, active=active,
                     tracked=tracked, owners=owners, automatic=automatic, legacy=False)
         if automatic:
             meta["rolling"] = True
+        if theme:
+            meta["theme"] = theme
         write_json(self.root / "backups" / (sid + ".json"), meta)
         return meta
 

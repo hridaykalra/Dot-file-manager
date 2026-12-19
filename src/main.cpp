@@ -100,6 +100,12 @@ int main(int argc, char **argv)
             } else if (step == 7) {
                 succeeded &= click("profile-switch-button");
             } else if (step == 8) {
+                auto *inspector = window->findChild<QObject *>("inspector");
+                succeeded &= isOpen("inspector") && inspector
+                    && QMetaObject::invokeMethod(inspector, "selectAllChanges") && click("apply-button");
+            } else if (step == 9) {
+                succeeded &= isOpen("confirmation") && click("confirm-button");
+            } else if (step == 10) {
                 QFile switched(bridge.home() + "/.config/hypr/desktop.lua");
                 succeeded &= !isOpen("inspector") && !isOpen("confirmation")
                     && bridge.overview().value("active").toString() == qEnvironmentVariable("DOT_MANAGER_SMOKE_PROFILE")
@@ -114,16 +120,16 @@ int main(int argc, char **argv)
                         break;
                     }
                 }
-            } else if (step == 9) {
-                succeeded &= click("restore-button");
-            } else if (step == 10) {
-                succeeded &= isOpen("inspector") && click("select-all-restore") && click("apply-button");
             } else if (step == 11) {
-                succeeded &= isOpen("confirmation") && click("confirm-button");
+                succeeded &= click("restore-button");
             } else if (step == 12) {
+                succeeded &= isOpen("inspector") && click("select-all-restore") && click("apply-button");
+            } else if (step == 13) {
+                succeeded &= isOpen("confirmation") && click("confirm-button");
+            } else if (step == 14) {
                 succeeded &= !isOpen("inspector") && window->property("toastText").toString().contains("Restored");
                 window->setProperty("page", 2);
-            } else if (step == 13) {
+            } else if (step == 15) {
                 auto *configsPage = window->findChild<QObject *>("configuration-page");
                 const auto rows = window->property("configRows");
                 const auto configs = rows.canConvert<QVariantList>() ? rows.toList()
@@ -137,7 +143,7 @@ int main(int argc, char **argv)
                     }
                 }
                 succeeded = succeeded && selected && click("config-edit-button");
-            } else if (step == 14) {
+            } else if (step == 16) {
                 auto *contents = window->findChild<QObject *>("config-editor-contents");
                 const auto text = contents ? contents->property("text").toString() : QString();
                 succeeded &= isOpen("config-editor") && text == "return { gaps_in = 6 }\n";
@@ -148,7 +154,7 @@ int main(int argc, char **argv)
                     qCritical("Editor failed to open with fixture text (open=%d, expected 23 characters, got %lld)",
                               isOpen("config-editor"), static_cast<long long>(text.size()));
                 }
-            } else if (step == 15) {
+            } else if (step == 17) {
                 succeeded &= !isOpen("config-editor") && window->property("toastText").toString().contains("Edited");
                 if (directProfile.isEmpty()) {
                     if (succeeded)
@@ -157,30 +163,42 @@ int main(int argc, char **argv)
                     window->setProperty("profileId", directProfile);
                     window->setProperty("page", 1);
                 }
-            } else if (step == 16) {
+            } else if (step == 18) {
                 succeeded &= click("profile-actions-button");
-            } else if (step == 17) {
+            } else if (step == 19) {
                 succeeded &= isOpen("profile-actions-menu") && window->findChild<QObject *>("profile-inspect-item")
                     && click("preview-button");
-            } else if (step == 18) {
+            } else if (step == 20) {
                 auto *inspector = window->findChild<QObject *>("inspector");
                 succeeded &= isOpen("inspector") && bridge.overview().value("active").toString() != directProfile
                     && QMetaObject::invokeMethod(inspector, "inspectFirstChange");
-            } else if (step == 19) {
+            } else if (step == 21) {
                 auto *inspector = window->findChild<QObject *>("inspector");
                 succeeded &= isOpen("inspector") && save("preview") && QMetaObject::invokeMethod(inspector, "close");
                 window->setProperty("profileId", bridge.overview().value("active"));
-            } else if (step == 20) {
+            } else if (step == 22) {
                 succeeded &= !isOpen("inspector") && click("library-switch-" + directProfile);
-            } else if (step == 21) {
+            } else if (step == 23) {
+                auto *inspector = window->findChild<QObject *>("inspector");
+                succeeded &= isOpen("inspector") && inspector
+                    && QMetaObject::invokeMethod(inspector, "selectAllChanges") && click("apply-button");
+            } else if (step == 24) {
+                succeeded &= isOpen("confirmation") && click("confirm-button");
+            } else if (step == 25) {
                 succeeded &= !isOpen("inspector") && !isOpen("confirmation")
                     && bridge.overview().value("active").toString() == directProfile
                     && window->property("profileId").toString() == directProfile;
                 if (succeeded && returnProfile.isEmpty())
                     app.quit();
-            } else if (step == 22) {
+            } else if (step == 26) {
                 succeeded &= click("library-switch-" + returnProfile);
-            } else if (step == 23) {
+            } else if (step == 27) {
+                auto *inspector = window->findChild<QObject *>("inspector");
+                succeeded &= isOpen("inspector") && inspector
+                    && QMetaObject::invokeMethod(inspector, "selectAllChanges") && click("apply-button");
+            } else if (step == 28) {
+                succeeded &= isOpen("confirmation") && click("confirm-button");
+            } else if (step == 29) {
                 QFile content(bridge.home() + "/.config/hypr/desktop.lua");
                 succeeded &= !isOpen("inspector") && !isOpen("confirmation")
                     && bridge.overview().value("active").toString() == returnProfile
@@ -188,25 +206,25 @@ int main(int argc, char **argv)
                 if (succeeded && !checkPlugins)
                     app.quit();
                 window->setProperty("profileId", directProfile);
-            } else if (step == 24) {
+            } else if (step == 30) {
                 succeeded &= click("profile-plugin-button");
-            } else if (step == 25) {
+            } else if (step == 31) {
                 succeeded &= isOpen("plugin-dialog") && save("plugins") && click("plugin:smoke.provider");
-            } else if (step == 26) {
+            } else if (step == 32) {
                 succeeded &= isOpen("plugin-dependencies") && save("plugin-dependencies")
                     && click("plugin-cancel-dependencies");
-            } else if (step == 27) {
+            } else if (step == 33) {
                 succeeded &= !isOpen("plugin-dependencies") && click("plugin:smoke.provider");
-            } else if (step == 28) {
+            } else if (step == 34) {
                 succeeded &= isOpen("plugin-dependencies") && click("plugin-confirm-dependencies");
-            } else if (step == 29) {
+            } else if (step == 35) {
                 succeeded &= !isOpen("plugin-dependencies") && click("widgets-tab") && save("widgets");
-            } else if (step == 30) {
+            } else if (step == 36) {
                 succeeded &= click("restore-component-defaults");
-            } else if (step == 31) {
+            } else if (step == 37) {
                 succeeded &= isOpen("plugin-dependencies") && save("restore-widget-defaults")
                     && click("plugin-confirm-dependencies");
-            } else if (step == 32) {
+            } else if (step == 38) {
                 succeeded &= !isOpen("plugin-dependencies")
                     && window->property("toastText").toString().contains("Restored widget defaults");
                 if (succeeded)

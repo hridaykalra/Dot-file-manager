@@ -13,6 +13,7 @@ Dialog {
     property var diff: ({})
     property bool compare: false
     property bool standalone: false
+    property bool committing: false
     readonly property bool restoring: plan.mode === "restore" || plan.mode === "stock"
     readonly property var picked: rows.filter(row => !!selected[row.path]).map(row => row.path)
     readonly property var filters: [qsTr("All statuses"), ...Array.from(new Set(rows.map(row => row.status))).sort()]
@@ -29,6 +30,11 @@ Dialog {
     modal: true
     closePolicy: backend.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
     background: Panel { border.color: AppStyle.focus }
+    onClosed: committing = false
+    Connections {
+        target: backend
+        function onFailed() { dialog.committing = false }
+    }
 
     function showPlan(payload) {
         standalone = false
@@ -76,6 +82,9 @@ Dialog {
         if (changed.length)
             inspect(changed.find(row => row.status === "Conflict") || changed[0])
     }
+    function selectAllChanges() {
+        selectRows(changed)
+    }
     function selectRows(choices) {
         const copy = {}
         for (const row of choices) copy[row.path] = true
@@ -87,6 +96,7 @@ Dialog {
         selected = copy
     }
     function applying() {
+        committing = true
         backend.run("apply", {id: plan.id, mode: plan.mode, token: plan.token, paths: picked})
     }
 
@@ -109,6 +119,13 @@ Dialog {
                   .arg(dialog.changed.length).arg(dialog.conflicts.length).arg(dialog.protectedFiles.length)
             color: AppStyle.muted; size: 12; wrapMode: Text.Wrap
         }
+        Txt {
+            Layout.fillWidth: true; Layout.leftMargin: 17; Layout.rightMargin: 17
+            visible: !dialog.compare && !dialog.standalone && text.length > 0
+            text: dialog.plan.issue || dialog.plan.notice || ""
+            color: dialog.plan.issue ? AppStyle.warn : AppStyle.muted
+            size: 12; wrapMode: Text.Wrap
+        }
     }
     contentItem: ColumnLayout {
         spacing: 10
@@ -129,9 +146,9 @@ Dialog {
             UiButton {
                 objectName: "select-all-restore"
                 text: qsTr("Select all changes"); quiet: true
-                visible: !dialog.compare && dialog.plan.mode === "restore"
+                visible: !dialog.compare
                 enabled: !backend.busy && dialog.changed.length > 0
-                onClicked: dialog.selectRows(dialog.changed)
+                onClicked: dialog.selectAllChanges()
             }
         }
         RowLayout {
@@ -268,20 +285,27 @@ Dialog {
             Txt {
                 Layout.fillWidth: true
                 visible: !dialog.compare && !dialog.standalone
-                text: qsTr("%1 selected. A backup is saved before writes.").arg(dialog.picked.length)
+                text: dialog.plan.theme && dialog.picked.length < dialog.changed.length
+                      ? qsTr("Select all theme changes to continue.")
+                      : qsTr("%1 selected. A backup is saved before writes.").arg(dialog.picked.length)
                 wrapMode: Text.Wrap; size: 12; color: AppStyle.muted
             }
             Item { Layout.fillWidth: true; visible: dialog.compare || dialog.standalone }
             UiButton { text: qsTr("Close"); enabled: !backend.busy; onClicked: dialog.close() }
             UiButton {
                 objectName: "apply-button"
-                text: dialog.picked.length ? (dialog.restoring ? qsTr("Restore selected") : qsTr("Apply selected")) : qsTr("Set active")
+                text: dialog.committing ? (dialog.restoring ? qsTr("Restoring…") : qsTr("Applying…"))
+                      : dialog.plan.theme ? (dialog.restoring ? qsTr("Restore theme") : qsTr("Apply theme"))
+                      : dialog.picked.length ? (dialog.restoring ? qsTr("Restore selected") : qsTr("Apply selected")) : qsTr("Set active")
                 primary: true
                 visible: !dialog.compare && !dialog.standalone
-                enabled: !backend.busy && (dialog.picked.length > 0 ||
+                enabled: !backend.busy && !dialog.plan.issue && (dialog.plan.theme
+                         ? dialog.picked.length === dialog.changed.length
+                         : dialog.picked.length > 0 ||
                          (dialog.plan.mode !== "restore" && dialog.changed.length === 0 && dialog.rows.some(row => row.status === "Unchanged")))
                 onClicked: {
-                    const message = dialog.conflicts.some(row => dialog.selected[row.path])
+                    const message = dialog.plan.theme ? qsTr("Apply the reviewed Omarchy theme change and save a rollback point?")
+                        : dialog.conflicts.some(row => dialog.selected[row.path])
                         ? qsTr("Apply %1 selected changes, including the marked local replacements or removals?").arg(dialog.picked.length)
                         : qsTr("Continue with %1 selected file changes?").arg(dialog.picked.length)
                     host.confirm(dialog.title, message, "apply", {}, text)

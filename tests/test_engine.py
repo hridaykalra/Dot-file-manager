@@ -53,6 +53,108 @@ class EngineTests(unittest.TestCase):
         return self.run_command("apply", mode=plan["mode"], id=plan["id"],
                                 token=plan["token"], paths=paths)
 
+    def setup_themes(self):
+        desktop = self.engine.desktop
+        desktop.omarchy = True
+        desktop.theme_set = ["omarchy-fixture", "theme", "set"]
+        desktop.root = self.root / "native"
+        (desktop.root / "themes" / "catppuccin").mkdir(parents=True)
+        name = self.write(self.home, ".local/state/omarchy/current/theme.name", "catppuccin")
+
+        def activate(theme):
+            name.write_text(theme)
+            return ""
+
+        return desktop, activate
+
+    def test_nested_theme_preview_activation_restore_and_redo(self):
+        desktop, activate = self.setup_themes()
+        colors = 'background = "#112233"\nforeground = "#ffffff"\n'
+        self.write(self.repo, "variant/theme/colors.toml", colors)
+        self.write(self.repo, "variant/theme/backgrounds/wall.png", "wall")
+        self.write(self.repo, "variant/theme/hyprland.lua", "untrusted code")
+        self.write(self.repo, "install.sh", "untrusted installer", 0o700)
+        profile = self.import_profile("Omarchy Solitude Theme")
+        row = self.run_command("overview")["profiles"][0]
+        self.assertEqual(row["content"], "omarchy-theme")
+        self.assertTrue(row["ready"])
+        self.assertFalse(row["installed"])
+        plan, files = self.plan(profile)
+        slug = plan["theme"]["slug"]
+        scope = ".config/omarchy/themes/" + slug
+        self.assertEqual(set(files), {scope + "/colors.toml", scope + "/backgrounds/wall.png"})
+        with self.assertRaisesRegex(ValueError, "Select every change"):
+            self.apply(plan, scope + "/colors.toml")
+        with patch.object(desktop, "activate_theme", side_effect=activate):
+            self.apply(plan, *files)
+            self.assertEqual((self.home / scope / "colors.toml").read_text(), colors)
+            row = self.run_command("overview")["profiles"][0]
+            self.assertTrue(row["installed"] and row["active"])
+            self.assertIsNone(self.run_command("overview")["active"])
+            backup = self.run_command("overview")["backups"][0]["id"]
+            undo, files = self.plan(backup, "restore")
+            self.apply(undo, *files)
+            self.assertEqual(desktop.current_theme(), "catppuccin")
+            self.assertFalse((self.home / scope).exists())
+            redo, files = self.plan(self.run_command("overview")["backups"][0]["id"], "restore")
+            self.apply(redo, *files)
+            self.assertEqual(desktop.current_theme(), slug)
+
+    def test_theme_errors_explain_blocker_and_native_failure_rolls_back(self):
+        desktop, activate = self.setup_themes()
+        source = self.write(self.repo, "colors.toml", 'background = "black"\n')
+        invalid = self.import_profile("Invalid")
+        blocked, _ = self.plan(invalid)
+        self.assertIn("six-digit hex color", blocked["issue"])
+        source.write_text('background = "#112233"\nforeground = "#ffffff"\n')
+        profile = self.import_profile()
+        plan, files = self.plan(profile)
+        slug = plan["theme"]["slug"]
+
+        def fail_after_selecting(theme):
+            activate(theme)
+            if theme == slug:
+                raise ValueError("native switch failed")
+            return ""
+
+        with patch.object(desktop, "activate_theme", side_effect=fail_after_selecting):
+            with self.assertRaisesRegex(ValueError, "native switch failed"):
+                self.apply(plan, *files)
+        self.assertEqual(desktop.current_theme(), "catppuccin")
+        self.assertFalse((self.home / ".config/omarchy/themes" / slug).exists())
+        self.assertFalse(self.engine.store.journal.exists())
+
+    def test_foreign_hyprland_on_omarchy_exposes_standalone_config_only(self):
+        self.setup_themes()
+        wm = ".config/hypr/hyprland.lua"
+        current = self.write(self.home, wm, 'require("default.hypr.omarchy")')
+        self.write(self.repo, "Wrapper/Files/" + wm, "foreign")
+        self.write(self.repo, "Wrapper/Files/.config/fastfetch/config.jsonc", "{}")
+        profile = self.import_profile()
+        plan, files = self.plan(profile)
+        self.assertIn("replaces Omarchy", plan["notice"])
+        self.assertFalse(files[wm]["selectable"])
+        self.apply(plan, ".config/fastfetch/config.jsonc")
+        self.assertEqual(current.read_text(), 'require("default.hypr.omarchy")')
+
+    def test_config_reload_failure_restores_original_and_reloads_it(self):
+        path = ".config/hypr/desktop.lua"
+        current = self.write(self.home, path, "before")
+        self.write(self.repo, "hypr/desktop.lua", "after")
+        plan, _ = self.plan(self.import_profile())
+        observed = []
+
+        def reload(paths, verify=True):
+            observed.append((current.read_text(), list(paths), verify))
+            if verify:
+                raise ValueError("Hyprland rejected the configuration")
+            return ""
+
+        with patch.object(self.engine.desktop, "reload", side_effect=reload):
+            with self.assertRaisesRegex(ValueError, "Hyprland rejected"):
+                self.apply(plan, path)
+        self.assertEqual(observed, [("after", [path], True), ("before", [path], False)])
+
     def test_plugin_controls_stage_dependencies_and_restore_widget_settings(self):
         path = ".config/omarchy/shell.json"
         provider = "example.provider"

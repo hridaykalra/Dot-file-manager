@@ -5,11 +5,11 @@ import QtQuick.Layouts
 Item {
     id: view
     required property var host
-    property var filtered: host.profiles.filter(p => host.match([p.name, p.kind, p.source, p.id].join(" "), host.query))
+    property var filtered: host.profiles.filter(p => host.match([p.name, host.contentLabel(p), p.source, p.id].join(" "), host.query))
     property var selected: host.profile
     property bool ready: selected && selected.kind !== "invalid" && !backend.busy
     function canSwitch(profile) {
-        return !!profile && profile.kind !== "invalid" && profile.count > 0 && !backend.busy
+        return !!profile?.ready && !backend.busy
     }
 
     ColumnLayout {
@@ -99,7 +99,7 @@ Item {
                                             Txt { id: titleLabel; Layout.fillWidth: true; text: profileRow.modelData.name; size: 13; strong: true; elide: Text.ElideRight }
                                             Txt {
                                                 Layout.fillWidth: true
-                                                text: qsTr("%1 · %2").arg(host.kindLabel(profileRow.modelData.kind)).arg(host.fileCount(profileRow.modelData.count))
+                                                text: qsTr("%1 · %2").arg(host.contentLabel(profileRow.modelData)).arg(host.fileCount(profileRow.modelData.count))
                                                 size: 11; color: AppStyle.muted; elide: Text.ElideRight
                                             }
                                         }
@@ -108,22 +108,17 @@ Item {
                                 UiButton {
                                     id: rowSwitch
                                     objectName: "library-switch-" + profileRow.modelData.id
-                                    Layout.preferredWidth: 63
                                     Layout.preferredHeight: 30
-                                    text: qsTr("Switch")
+                                    text: !profileRow.modelData.ready ? qsTr("Why unavailable?")
+                                          : profileRow.modelData.content === "omarchy-theme" ? qsTr("Apply theme")
+                                          : profileRow.modelData.active ? qsTr("Reapply") : qsTr("Switch")
                                     leftPadding: 9
                                     rightPadding: 9
-                                    hint: qsTr("Switch to %1").arg(profileRow.modelData.name)
+                                    hint: profileRow.modelData.ready ? qsTr("Review %1").arg(profileRow.modelData.name)
+                                                                      : profileRow.modelData.caution
                                     Accessible.name: hint
-                                    enabled: view.canSwitch(profileRow.modelData) && !profileRow.modelData.active
-                                    visible: !profileRow.modelData.active
+                                    enabled: !backend.busy
                                     onClicked: host.switchProfile(profileRow.modelData.id)
-                                }
-                                Item {
-                                    visible: profileRow.modelData.active
-                                    Layout.preferredWidth: 63
-                                    Layout.preferredHeight: 30
-                                    Badge { anchors.centerIn: parent; label: qsTr("Active"); ink: AppStyle.good }
                                 }
                             }
                             TapHandler {
@@ -183,8 +178,9 @@ Item {
                                         size: 22; strong: true; elide: Text.ElideRight
                                     }
                                     RowLayout {
-                                        Badge { label: view.selected ? host.kindLabel(view.selected.kind) : ""; ink: host.tint(view.selected ? view.selected.kind : "") }
+                                        Badge { label: host.contentLabel(view.selected); ink: host.tint(view.selected ? view.selected.kind : "") }
                                         Badge { visible: !!view.selected?.active; label: qsTr("Active"); ink: AppStyle.good }
+                                        Badge { visible: !!view.selected?.installed && !view.selected.active; label: qsTr("Installed"); ink: AppStyle.muted }
                                         Badge { visible: !!view.selected?.default; label: qsTr("Default"); ink: AppStyle.focus }
                                     }
                                 }
@@ -207,16 +203,20 @@ Item {
                                 spacing: 8
                                 UiButton {
                                     objectName: "profile-switch-button"
-                                    text: view.selected?.active ? qsTr("Reapply profile") : qsTr("Switch to profile")
-                                    hint: qsTr("Back up the current files and apply this profile’s saved configuration.")
+                                    text: !view.selected?.ready ? qsTr("Why unavailable?")
+                                          : view.selected.content === "omarchy-theme" ? qsTr("Apply theme")
+                                          : view.selected.active ? qsTr("Reapply profile") : qsTr("Switch to profile")
+                                    hint: view.selected?.ready ? qsTr("Review affected files before applying.")
+                                                               : (view.selected?.caution || "")
                                     glyph: "arrow"; primary: true
-                                    enabled: view.canSwitch(view.selected)
+                                    enabled: !!view.selected && !backend.busy
                                     onClicked: host.switchProfile(host.profileId)
                                 }
                                 UiButton {
                                     objectName: "profile-plugin-button"
                                     text: qsTr("Plugin"); glyph: "layers"
                                     hint: qsTr("Manage this profile’s Omarchy plugins and widgets.")
+                                    visible: view.selected?.content !== "omarchy-theme"
                                     enabled: view.ready && !backend.busy
                                     onClicked: host.showPlugins(host.profileId, view.selected.name)
                                 }
@@ -237,6 +237,7 @@ Item {
                             }
                             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: AppStyle.border }
                             RowLayout {
+                                visible: view.selected?.content !== "omarchy-theme"
                                 Layout.fillWidth: true
                                 Txt { text: qsTr("File mappings"); strong: true; Layout.fillWidth: true }
                                 UiButton {
@@ -247,7 +248,7 @@ Item {
                             }
                             Txt {
                                 Layout.fillWidth: true; wrapMode: Text.Wrap
-                                visible: !(host.profileDetails.mappings || []).length
+                                visible: view.selected?.content !== "omarchy-theme" && !(host.profileDetails.mappings || []).length
                                 text: qsTr("Add a mapping from a profile file or folder to a path in your home directory.")
                                 size: 12; color: AppStyle.muted
                             }
@@ -309,7 +310,7 @@ Item {
         objectName: "profile-actions-menu"
         MenuItem {
             objectName: "preview-button"
-            text: qsTr("Preview switch")
+            text: view.selected?.content === "omarchy-theme" ? qsTr("Preview theme") : qsTr("Preview switch")
             enabled: view.canSwitch(view.selected)
             onTriggered: host.preview("switch", host.profileId)
         }
@@ -328,7 +329,8 @@ Item {
         MenuSeparator {}
         MenuItem {
             text: qsTr("Compare profiles…")
-            enabled: view.ready && host.profiles.filter(p => p.kind !== "invalid").length > 1
+            enabled: view.ready && host.profiles.some(p => p.id !== view.selected.id && p.kind !== "invalid"
+                                    && (p.content === "omarchy-theme") === (view.selected.content === "omarchy-theme"))
             onTriggered: host.form("compare", qsTr("Compare profiles"), {id: host.profileId, name: view.selected.name})
         }
         MenuItem {

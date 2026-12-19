@@ -21,10 +21,11 @@ Dialog {
     readonly property bool named: !mapping && !comparison && !attaching
     readonly property bool describing: ["create", "stock", "rename", "folder", "git"].includes(action)
     readonly property bool location: importing || exporting || mapping || attaching
-    readonly property string dispatch: github || (importing && method.currentIndex === 1) ? "git" : action
+    readonly property string dispatch: github || (importing && method.currentIndex === 0) ? "git" : action
     readonly property var alternatives: creating ? [qsTr("Local configuration"), qsTr("GitHub repository")] :
-        importing ? [qsTr("Local folder"), qsTr("Git repository")] : comparison ?
-        host.profiles.filter(p => p.id !== options.id && p.kind !== "invalid") : []
+        importing ? [qsTr("Git repository"), qsTr("Local folder")] : comparison ?
+        host.profiles.filter(p => p.id !== options.id && p.kind !== "invalid"
+                                  && (p.content === "omarchy-theme") === (host.profile?.content === "omarchy-theme")) : []
     readonly property var backupSource: [{id: "", name: qsTr("Default scope")}, {id: "@live", name: qsTr("Discovered live files")},
                                         ...host.profiles.filter(p => p.kind !== "invalid")]
 
@@ -45,7 +46,8 @@ Dialog {
         destination.text = ""
         capture.checked = host.settings.capture !== false
         selector.currentIndex = 0
-        if (named) nameField.forceActiveFocus()
+        if (importing) source.forceActiveFocus()
+        else if (named) nameField.forceActiveFocus()
         else if (mapping || attaching) source.forceActiveFocus()
         else method.forceActiveFocus()
     }
@@ -96,6 +98,13 @@ Dialog {
         if (comparison) args = {left: options.id, right: method.currentValue}
         if (exporting) args.destination = source.text.trim().replace(/\/$/, "") + "/" + nameField.text.trim()
         if (action === "backup") args.profile = selector.currentValue || ""
+        if (dispatch === "git") {
+            cloning = true
+            const githubSource = githubRepository(args.source)
+            if (githubSource) args.source = githubSource.url
+            backend.run(dispatch, args)
+            return
+        }
         close()
         backend.run(dispatch, args)
     }
@@ -187,9 +196,14 @@ Dialog {
             Field {
                 id: source; Layout.fillWidth: true
                 placeholderText: editor.attaching ? ".config/hypr/hyprland.lua" : editor.mapping ? "hypr/hyprland.lua" : editor.dispatch === "git" ? "https://github.com/user/dotfiles" : backend.home()
-                onEditingFinished: {
-                    if (editor.importing && !nameField.text && text)
-                        nameField.text = text.replace(/\/$/, "").split("/").pop().replace(/\.git$/, "")
+                readOnly: editor.cloning
+                onTextEdited: {
+                    if (!editor.importing) return
+                    const next = editor.githubRepository(text)?.name
+                                 || text.trim().replace(/\/$/, "").split("/").pop().replace(/\.git$/, "")
+                    if (!nameField.text.trim() || nameField.text === editor.suggestedName)
+                        nameField.text = next
+                    editor.suggestedName = next
                 }
             }
             UiButton { text: qsTr("Browse"); glyph: "folder"; visible: !editor.mapping && !editor.attaching && editor.dispatch !== "git"; onClicked: backend.pickFolder() }

@@ -20,10 +20,16 @@ Launch **Dot File Manager** from the app launcher or run `dot-file-manager`.
 ## Quick start
 
 1. Open **Profiles → Capture stock** to save your current configuration.
-2. Choose **New profile** to add a GitHub repository, or **Import** for a local folder.
-3. Select **Switch to profile** to apply it. Use **Plugin** beside the switch button to manage its Omarchy plugins and widgets.
+2. Choose **Import**, paste a GitHub repository URL, and select **Import profile**. For a folder on disk, change the source to **Local folder**.
+3. Open **Apply theme** for an Omarchy theme or **Switch to profile** for dotfiles. Review the files and select any local replacements you want to make before confirming.
 
 Use **Configurations** to compare or edit files and **Backups** to restore them. The app keeps the latest three automatic backups as well as your manual backups.
+
+### What can be applied
+
+- **Omarchy themes** use a `colors.toml` palette. Dot File Manager installs reviewed appearance files and wallpapers into their own directory under `~/.config/omarchy/themes`. Omarchy generates the remaining files and applies the theme through its native command. The previous native theme is recorded for rollback. Bundled scripts, Lua, terminal launch settings, and editor extension installers are omitted.
+- **Omarchy and Hyprland dotfiles** are mapped to user configuration paths. On Omarchy, an imported compositor entry point must use the installed format and load Omarchy defaults. Where a foreign setup ships standalone btop or fastfetch settings, those can be applied independently.
+- **Desktop shells** such as HyDE, Caelestia, and Illogical Impulse require upstream dependencies and setup. A full shell installation is outside the apply workflow. The manager shows which standalone settings it can apply and leaves third-party installers untouched.
 
 ## Update or uninstall
 

@@ -1,13 +1,28 @@
 """Recoverable file transactions, with a durable undo record before every write."""
+from fnmatch import fnmatchcase
+import subprocess
+
+from desktop import THEMES, THEME_ID
 from files import Tree, sync_dir
-from profiles import protection
+from profiles import protection, inside
 from storage import read_json, write_json
 
 
+def destination_issue(path, settings, theme=None):
+    slug = theme.get("slug", "") if theme else ""
+    if (THEME_ID.fullmatch(slug) and path.startswith(f"{THEMES}/{slug}/")
+            and not protection(path.replace(f"{THEMES}/{slug}", ".config/omarchy", 1), {})):
+        if any(inside(path, rule) or fnmatchcase(path, rule) for rule in settings.get("exclusions", [])):
+            return "Excluded by your protection rules"
+        return ""
+    return protection(path, settings)
+
+
 class Transactions:
-    def __init__(self, storage, home):
+    def __init__(self, storage, home, desktop=None):
         self.storage = storage
         self.live = Tree(home)
+        self.desktop = desktop
 
     @staticmethod
     def temporary(journal, ordinal):
@@ -17,10 +32,12 @@ class Transactions:
         journal = read_json(self.storage.journal)
         if journal is None:
             return
+        theme = journal.get("theme")
+        desktop_started = journal.get("desktop_started", False)
         for ordinal, path in enumerate(journal["started"]):
             parent = path.rsplit("/", 1)[0]
             temporary = self.temporary(journal, ordinal)
-            if not protection(path, {}):
+            if not destination_issue(path, {}, theme):
                 self.live.unlink_if_present(parent + "/" + temporary)
                 self.live.unlink_if_present(parent + "/" + temporary + "-undo")
         committed = self.storage.state().get("committed") == journal["id"]
@@ -30,7 +47,7 @@ class Transactions:
             for ordinal in reversed(range(len(journal["started"]))):
                 path = journal["started"][ordinal]
                 try:
-                    if protection(path, {}):
+                    if destination_issue(path, {}, theme):
                         raise ValueError("Protected destination")
                     current = self.live.fingerprint(path)
                     before = snapshot["entries"][path]
@@ -48,6 +65,16 @@ class Transactions:
                                  " remains available.\n" + "\n".join(problems))
             for path in sorted(journal["directories"], key=lambda path: path.count("/"), reverse=True):
                 self.live.remove_empty(path)
+            if self.desktop and desktop_started:
+                try:
+                    if theme and self.desktop.current_theme() in {theme["before"], theme["after"], ""}:
+                        self.desktop.activate_theme(theme["before"])
+                    elif not theme:
+                        self.desktop.reload(journal["started"], verify=False)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    raise ValueError(f"Backup {journal['id']} restored the files, but desktop recovery failed. {error}") from error
+        elif theme:
+            self.clean_theme(theme)
         self.clear()
         if committed:
             self.prune_after_commit()
@@ -63,15 +90,26 @@ class Transactions:
             return f"Older automatic backups could not be removed: {error}"
         return ""
 
-    def apply(self, state, writes, active, tracked, owners, label, message):
+    def clean_theme(self, theme):
+        slug = theme["slug"]
+        if THEME_ID.fullmatch(slug):
+            root = f"{THEMES}/{slug}"
+            try:
+                self.live.remove_empty(root + "/backgrounds")
+                self.live.remove_empty(root)
+            except OSError as error:
+                return f"Could not clean up empty theme folders: {error}"
+        return ""
+
+    def apply(self, state, writes, active, tracked, owners, label, message, theme=None):
         """Each entry contains the reviewed fingerprint and a frozen desired object."""
-        if not writes:
+        if not writes and not theme:
             raise ValueError("Select at least one file to change")
         before = {}
         after = {}
         directories = set()
         for path, (expected, desired) in writes.items():
-            reason = protection(path, state["settings"])
+            reason = destination_issue(path, state["settings"], theme)
             if reason:
                 raise ValueError(f"{path}: {reason}")
             directories.update(self.live.check_write(path))
@@ -82,9 +120,9 @@ class Transactions:
             before[path] = current
             after[path] = desired
         snapshot = self.storage.snapshot(label, before, state.get("active"), state["tracked"],
-                                         state["owners"], automatic=True)
+                                         state["owners"], automatic=True, theme=theme)
         self.storage.record_automatic_backup(state, snapshot["id"])
-        journal = dict(id=snapshot["id"], after=after, started=[], directories=sorted(directories))
+        journal = dict(id=snapshot["id"], after=after, started=[], directories=sorted(directories), theme=theme)
         write_json(self.storage.journal, journal)
         try:
             for ordinal, path in enumerate(writes):
@@ -96,6 +134,14 @@ class Transactions:
                 self.live.write(path, data, mode, self.temporary(journal, ordinal))
                 if self.live.fingerprint(path) != after[path]:
                     raise ValueError(f"Write verification failed: {path}")
+            warning = ""
+            if self.desktop:
+                if theme and self.desktop.current_theme() != theme["before"]:
+                    raise ValueError("Omarchy's current theme changed. Open a fresh preview.")
+                journal["desktop_started"] = True
+                write_json(self.storage.journal, journal)
+                warning = (self.desktop.activate_theme(theme["after"]) if theme
+                           else self.desktop.reload(writes))
             for path, expected in after.items():
                 if self.live.fingerprint(path) != expected:
                     raise ValueError(f"File changed before commit: {path}")
@@ -104,5 +150,6 @@ class Transactions:
         except Exception:
             self.recover()
             raise
+        cleanup = self.clean_theme(theme) if theme else ""
         self.clear()
-        return self.prune_after_commit()
+        return " · ".join(filter(None, (warning, cleanup, self.prune_after_commit())))
