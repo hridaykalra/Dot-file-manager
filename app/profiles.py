@@ -18,7 +18,9 @@ ROOTS = (
     "kitty", "alacritty", "ghostty", "fish", "btop", "nvim", "tmux", "rofi", "wofi",
     "gtk-3.0", "gtk-4.0", "lazygit", "mpv", "starship.toml", "micro", "thunar", "zed",
 )
-HELPER_ROOTS = ("denon-agent-usage", "omarchy-glass", "omarchy-recess", "touchpad-control")
+HELPER_ROOTS = ("denon-agent-usage", "omarchy-glass", "omarchy-recess", "touchpad-control",
+                "hyde", "hypr", "wallbash", "waybar", "fastfetch", "icons", "konsole", "kxmlgui5",
+                "dolphin", "kio")
 PROTECTED = (
     ".config/foot", ".config/hypr/monitors.lua", ".config/hypr/monitors.conf",
     ".config/keyd", ".config/systemd", ".config/autostart", ".config/environment.d",
@@ -36,11 +38,14 @@ def allowed(path):
     segments = parts(path)
     return ((segments[0] == ".config" and len(segments) >= 2)
             or (segments[:2] == [".local", "bin"] and len(segments) >= 3)
+            or (segments[:3] in ([".local", "lib", "hyde"], [".local", "state", "hyde"])
+                and len(segments) >= 4)
             or (segments[:2] == [".local", "share"] and len(segments) >= 4 and segments[2] in HELPER_ROOTS))
 
 
 def directory_scope(path):
-    return path in (".config", ".local/bin") or any(path == f".local/share/{root}" for root in HELPER_ROOTS)
+    return path in (".config", ".local/bin", ".local/lib/hyde", ".local/state/hyde") or any(
+        path == f".local/share/{root}" for root in HELPER_ROOTS)
 
 
 def protection(path, settings):
@@ -151,6 +156,36 @@ def discover(tree, live=False):
             if ".config/hypr" not in candidates and tree.kind(name) == "file" and tree.kind("colors.toml") != "file":
                 candidates[f".config/hypr/{name}"] = name
     return [{"source": source, "destination": dest} for dest, source in candidates.items()]
+
+
+def complete_layout(tree, rules):
+    """Extend recognized home layouts with their remaining application and data files."""
+    candidates = {rule["destination"]: rule["source"] for rule in rules}
+    parents = []
+    folders = list(directories(tree))
+    explicit = [folder for folder in folders if folder.rpartition("/")[2] == ".config"]
+    default = ".config" if ".config" in explicit else explicit[0] if len(explicit) == 1 else None
+    for folder in folders:
+        _, _, leaf = folder.rpartition("/")
+        if leaf not in {".config", "config", "dot_config"}:
+            continue
+        if folder != default and not any(source.startswith(folder + "/") for source in candidates.values()):
+            continue
+        parents.append(folder.rpartition("/")[0])
+        for name, directory, regular in tree.entries(folder):
+            path = f".config/{name}"
+            if (directory or regular) and not protection(path, {}) and not any(
+                    inside(existing, path) for existing in candidates):
+                candidates[path] = f"{folder}/{name}"
+    for parent in dict.fromkeys(parents):
+        prefix = parent + "/" if parent else ""
+        local = ("bin", "lib/hyde", "state/hyde", *(f"share/{root}" for root in HELPER_ROOTS))
+        for path in local:
+            source = prefix + ".local/" + path
+            target = ".local/" + path
+            if tree.kind(source) == "directory" and not any(inside(existing, target) for existing in candidates):
+                candidates[target] = source
+    return [dict(source=source, destination=destination) for destination, source in candidates.items()]
 
 
 def scoped_live_files(tree, rules):
@@ -285,7 +320,7 @@ class Profiles:
             profile = dict(id=pid, name=name, description=description.strip(), created=now(),
                            kind="stock" if stock else ("custom" if live or not source else "imported"),
                            url=origin or ("Current configuration" if live else "Local profile"),
-                           version=version, repo="repo", mappings=[])
+                           version=version, repo="repo", mappings=[], autoMapped=auto_map)
             if source:
                 tree = Tree(source)
                 if live:
@@ -306,11 +341,22 @@ class Profiles:
                         profile["description"] = description.strip() or portable.get("description", "")
                         profile["version"] = portable.get("version", "")
                         profile["disabled"] = portable.get("disabled", [])
-                    to_copy = tree.walk(descend=lambda p: parts(p)[-1] not in IGNORED)
+                    to_copy = tree.walk(descend=lambda p: parts(p)[-1] not in IGNORED,
+                                        include_special=portable is None)
                 dest = Tree(repo)
                 total = 0
                 for index, path in enumerate(to_copy):
-                    data, mode = tree.read(path)
+                    source_path = path
+                    if not live and portable is None and tree.kind(path) == "symlink":
+                        try:
+                            source_path = str((tree.root / path).resolve(strict=True).relative_to(tree.root.resolve()))
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+                        if any(segment in IGNORED for segment in parts(source_path)) or tree.kind(source_path) != "file":
+                            continue
+                    elif not live and portable is None and tree.kind(path) != "file":
+                        continue
+                    data, mode = tree.read(source_path)
                     if data is None:
                         raise ValueError(f"Source disappeared: {path}")
                     total += len(data)

@@ -155,6 +155,73 @@ class EngineTests(unittest.TestCase):
                 self.apply(plan, path)
         self.assertEqual(observed, [("after", [path], True), ("before", [path], False)])
 
+    def test_full_switch_replaces_departing_profile_files_and_restores_originals(self):
+        shared = ".config/fastfetch/config.jsonc"
+        added = ".config/qt6ct/theme.conf"
+        unrelated = ".config/other/config"
+        self.write(self.home, shared, "original")
+        self.write(self.home, unrelated, "keep")
+        self.write(self.repo, "nested/.config/fastfetch/config.jsonc", "first")
+        self.write(self.repo, "nested/" + added, "owned by first")
+        first = self.import_profile("First")
+        plan, rows = self.plan(first, "activate")
+        self.assertTrue(rows[shared]["selected"])
+        with self.assertRaisesRegex(ValueError, "every profile change"):
+            self.apply(plan, shared)
+        self.run_command("switch", id=first)
+        self.assertEqual((self.home / added).read_text(), "owned by first")
+        second_repo = self.root / "second"
+        target = ".config/btop/btop.conf"
+        self.write(second_repo, target, "second")
+        second = self.run_command("folder", name="Second", source=str(second_repo))["id"]
+        plan, rows = self.plan(second, "activate")
+        self.assertTrue(rows[shared]["departing"] and rows[added]["departing"])
+        self.assertEqual(rows[added]["status"], "Remove")
+        self.apply(plan, *(path for path, row in rows.items() if row["selectable"]))
+        self.assertEqual((self.home / shared).read_text(), "original")
+        self.assertFalse((self.home / added).exists())
+        self.assertEqual((self.home / unrelated).read_text(), "keep")
+        backup = self.engine.store.state()["automatic_history"][0]
+        undo, rows = self.plan(backup, "restore")
+        self.apply(undo, *(path for path, row in rows.items() if row["selectable"]))
+        self.assertEqual((self.home / shared).read_text(), "first")
+        self.assertEqual((self.home / added).read_text(), "owned by first")
+        self.assertFalse((self.home / target).exists())
+
+    def test_full_switch_resolves_declared_dependencies_before_writing(self):
+        self.write(self.repo, "fastfetch/config.jsonc", "{}")
+        self.write(self.repo, "dotfiles.toml", '[dependencies]\npackages = ["example-package"]\n')
+        profile = self.import_profile()
+        expected = ".config/fastfetch/config.jsonc"
+        with patch.object(self.engine.desktop, "dependency_plan", side_effect=[
+            (["example-package"], [], []), (["example-package"], [], []),
+            (["example-package"], [], []), ([], [], []),
+        ]) as dependencies, patch.object(self.engine.desktop, "install_dependencies") as install:
+            plan, _ = self.plan(profile, "activate")
+            self.assertEqual(plan["packages"], ["example-package"])
+            with self.assertRaisesRegex(ValueError, "Approve the listed dependencies"):
+                self.apply(plan, expected)
+            self.assertFalse((self.home / expected).exists())
+            install.assert_not_called()
+            self.run_command("apply", mode="activate", id=profile, token=plan["token"], paths=[expected],
+                             installDependencies=True)
+            install.assert_called_once_with(["example-package"], [])
+            self.assertEqual(dependencies.call_args.args[0], {"example-package"})
+        self.assertEqual((self.home / expected).read_text(), "{}")
+
+    def test_blocked_destination_prevents_full_switch(self):
+        outside = self.write(self.root, "external", "outside")
+        blocked = self.home / ".config/fastfetch/link.jsonc"
+        blocked.parent.mkdir(parents=True)
+        blocked.symlink_to(outside)
+        self.write(self.repo, "fastfetch/link.jsonc", "incoming")
+        self.write(self.repo, "fastfetch/config.jsonc", "incoming")
+        profile = self.import_profile()
+        with self.assertRaisesRegex(ValueError, "cannot be changed"):
+            self.run_command("switch", id=profile)
+        self.assertFalse((blocked.parent / "config.jsonc").exists())
+        self.assertEqual(outside.read_text(), "outside")
+
     def test_plugin_controls_stage_dependencies_and_restore_widget_settings(self):
         path = ".config/omarchy/shell.json"
         provider = "example.provider"
@@ -381,7 +448,7 @@ class EngineTests(unittest.TestCase):
         self.write(self.repo, "hypr/blocked.lua", "profile file")
         pid = self.import_profile()
 
-        result = self.run_command("switch", id=pid)
+        result = self.run_command("switch", id=pid, overlay=True)
         self.assertIn("1 file skipped", result["message"])
         self.assertEqual(live.read_text(), "profile contents")
         self.assertEqual(live.stat().st_mode & 0o777, 0o640)

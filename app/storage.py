@@ -47,7 +47,7 @@ class Storage:
                 if legacy.get("last_profile"):
                     state["active"] = legacy["last_profile"]
                     break
-        return dict(settings={}, activity=[], hidden=[], overrides={}, disabled={}, tracked={}, owners={},
+        return dict(settings={}, activity=[], hidden=[], overrides={}, disabled={}, tracked={}, owners={}, originals={},
                     file_edits={}, plugin_placements={}) | state
 
     def commit(self, state, message):
@@ -80,7 +80,7 @@ class Storage:
             raise ValueError(f"Invalid mode for backup object: {key}")
         return data, mode
 
-    def snapshot(self, label, entries, active=None, tracked=None, owners=None, automatic=False, theme=None):
+    def snapshot(self, label, entries, active=None, tracked=None, owners=None, automatic=False, theme=None, originals=None):
         sid = uuid4().hex[:12]
         meta = dict(id=sid, name=label, created=now(), entries=entries, active=active,
                     tracked=tracked, owners=owners, automatic=automatic, legacy=False)
@@ -88,6 +88,8 @@ class Storage:
             meta["rolling"] = True
         if theme:
             meta["theme"] = theme
+        if originals is not None:
+            meta["originals"] = originals
         write_json(self.root / "backups" / (sid + ".json"), meta)
         return meta
 
@@ -136,7 +138,7 @@ class Storage:
         summaries = []
         for path in (self.root / "backups").glob("*.json"):
             meta = read_json(path)
-            summaries.append({k: v for k, v in meta.items() if k not in ("entries", "tracked", "owners", "rolling")} |
+            summaries.append({k: v for k, v in meta.items() if k not in ("entries", "tracked", "owners", "originals", "rolling")} |
                              {"count": len(meta["entries"])})
         for root in self.legacy:
             for path in (root / "snapshots").glob("*/snapshot.json"):
@@ -187,11 +189,14 @@ class Storage:
         if self.journal.exists():
             raise ValueError("A file transaction still needs its recovery backup")
         used = set()
-        for edits in self.state()["file_edits"].values():
+        state = self.state()
+        used.update(record["hash"] for record in state["originals"].values() if record)
+        for edits in state["file_edits"].values():
             used.update(edit["object"]["hash"] for edit in edits.values())
         for path, meta in backups.items():
             if path not in expired:
                 used.update(record["hash"] for record in meta["entries"].values() if record)
+                used.update(record["hash"] for record in meta.get("originals", {}).values() if record)
         for path in expired:
             path.unlink()
         # Persist manifest removal before reclaiming content shared by backup or profile records.

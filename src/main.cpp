@@ -100,11 +100,11 @@ int main(int argc, char **argv)
             } else if (step == 7) {
                 succeeded &= click("profile-switch-button");
             } else if (step == 8) {
-                auto *inspector = window->findChild<QObject *>("inspector");
-                succeeded &= isOpen("inspector") && inspector
-                    && QMetaObject::invokeMethod(inspector, "selectAllChanges") && click("apply-button");
+                succeeded &= isOpen("inspector") ? click("apply-button")
+                    : bridge.overview().value("active").toString() == qEnvironmentVariable("DOT_MANAGER_SMOKE_PROFILE");
             } else if (step == 9) {
-                succeeded &= isOpen("confirmation") && click("confirm-button");
+                if (isOpen("confirmation"))
+                    succeeded &= click("confirm-button");
             } else if (step == 10) {
                 QFile switched(bridge.home() + "/.config/hypr/desktop.lua");
                 succeeded &= !isOpen("inspector") && !isOpen("confirmation")
@@ -179,11 +179,11 @@ int main(int argc, char **argv)
             } else if (step == 22) {
                 succeeded &= !isOpen("inspector") && click("library-switch-" + directProfile);
             } else if (step == 23) {
-                auto *inspector = window->findChild<QObject *>("inspector");
-                succeeded &= isOpen("inspector") && inspector
-                    && QMetaObject::invokeMethod(inspector, "selectAllChanges") && click("apply-button");
+                succeeded &= isOpen("inspector") ? click("apply-button")
+                    : bridge.overview().value("active").toString() == directProfile;
             } else if (step == 24) {
-                succeeded &= isOpen("confirmation") && click("confirm-button");
+                if (isOpen("confirmation"))
+                    succeeded &= click("confirm-button");
             } else if (step == 25) {
                 succeeded &= !isOpen("inspector") && !isOpen("confirmation")
                     && bridge.overview().value("active").toString() == directProfile
@@ -193,11 +193,11 @@ int main(int argc, char **argv)
             } else if (step == 26) {
                 succeeded &= click("library-switch-" + returnProfile);
             } else if (step == 27) {
-                auto *inspector = window->findChild<QObject *>("inspector");
-                succeeded &= isOpen("inspector") && inspector
-                    && QMetaObject::invokeMethod(inspector, "selectAllChanges") && click("apply-button");
+                succeeded &= isOpen("inspector") ? click("apply-button")
+                    : bridge.overview().value("active").toString() == returnProfile;
             } else if (step == 28) {
-                succeeded &= isOpen("confirmation") && click("confirm-button");
+                if (isOpen("confirmation"))
+                    succeeded &= click("confirm-button");
             } else if (step == 29) {
                 QFile content(bridge.home() + "/.config/hypr/desktop.lua");
                 succeeded &= !isOpen("inspector") && !isOpen("confirmation")

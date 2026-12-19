@@ -15,6 +15,8 @@ Dialog {
     property bool standalone: false
     property bool committing: false
     readonly property bool restoring: plan.mode === "restore" || plan.mode === "stock"
+    readonly property bool fullSwitch: plan.mode === "activate"
+    readonly property var packages: [...(plan.packages || []), ...(plan.aur || [])]
     readonly property var picked: rows.filter(row => !!selected[row.path]).map(row => row.path)
     readonly property var filters: [qsTr("All statuses"), ...Array.from(new Set(rows.map(row => row.status))).sort()]
     readonly property var displayed: rows.filter(row => (filter.currentIndex <= 0 || filter.currentText === row.status)
@@ -97,7 +99,8 @@ Dialog {
     }
     function applying() {
         committing = true
-        backend.run("apply", {id: plan.id, mode: plan.mode, token: plan.token, paths: picked})
+        backend.run("apply", {id: plan.id, mode: plan.mode, token: plan.token, paths: picked,
+                              installDependencies: packages.length > 0})
     }
 
     header: ColumnLayout {
@@ -126,6 +129,12 @@ Dialog {
             color: dialog.plan.issue ? AppStyle.warn : AppStyle.muted
             size: 12; wrapMode: Text.Wrap
         }
+        Txt {
+            Layout.fillWidth: true; Layout.leftMargin: 17; Layout.rightMargin: 17
+            visible: dialog.packages.length > 0
+            text: qsTr("Dependencies to install (%1). The confirmation lists the packages.").arg(dialog.packages.length)
+            color: AppStyle.warn; size: 12; wrapMode: Text.Wrap
+        }
     }
     contentItem: ColumnLayout {
         spacing: 10
@@ -139,14 +148,14 @@ Dialog {
             }
             UiButton {
                 text: qsTr("Clear selection"); quiet: true
-                visible: !dialog.compare
+                visible: !dialog.compare && !dialog.fullSwitch
                 onClicked: dialog.selected = ({})
                 enabled: !backend.busy && dialog.picked.length > 0
             }
             UiButton {
                 objectName: "select-all-restore"
                 text: qsTr("Select all changes"); quiet: true
-                visible: !dialog.compare
+                visible: !dialog.compare && !dialog.fullSwitch
                 enabled: !backend.busy && dialog.changed.length > 0
                 onClicked: dialog.selectAllChanges()
             }
@@ -172,7 +181,7 @@ Dialog {
                         width: ListView.view.width
                         spacing: 2
                         CheckBox {
-                            visible: !dialog.compare
+                            visible: !dialog.compare && !dialog.fullSwitch
                             checked: !!dialog.selected[fileRow.modelData.path]
                             enabled: fileRow.modelData.selectable && !backend.busy
                             Accessible.name: qsTr("Select %1").arg(fileRow.modelData.path)
@@ -296,15 +305,25 @@ Dialog {
                 objectName: "apply-button"
                 text: dialog.committing ? (dialog.restoring ? qsTr("Restoring…") : qsTr("Applying…"))
                       : dialog.plan.theme ? (dialog.restoring ? qsTr("Restore theme") : qsTr("Apply theme"))
+                      : dialog.fullSwitch ? (dialog.packages.length ? qsTr("Install and switch") : qsTr("Switch profile"))
                       : dialog.picked.length ? (dialog.restoring ? qsTr("Restore selected") : qsTr("Apply selected")) : qsTr("Set active")
                 primary: true
                 visible: !dialog.compare && !dialog.standalone
                 enabled: !backend.busy && !dialog.plan.issue && (dialog.plan.theme
                          ? dialog.picked.length === dialog.changed.length
+                         : dialog.fullSwitch ? (dialog.picked.length === dialog.changed.length
+                                               && (dialog.changed.length > 0 || dialog.rows.some(row => row.status === "Unchanged")))
                          : dialog.picked.length > 0 ||
                          (dialog.plan.mode !== "restore" && dialog.changed.length === 0 && dialog.rows.some(row => row.status === "Unchanged")))
                 onClicked: {
+                    if (dialog.fullSwitch && !dialog.packages.length) {
+                        dialog.applying()
+                        return
+                    }
                     const message = dialog.plan.theme ? qsTr("Apply the reviewed Omarchy theme change and save a rollback point?")
+                        : dialog.packages.length ? qsTr("Install these dependencies and switch the full profile?\n\n%1%2")
+                            .arg((dialog.plan.packages || []).join(", "))
+                            .arg(dialog.plan.aur?.length ? qsTr("\n\nAUR packages run build scripts\n%1").arg(dialog.plan.aur.join(", ")) : "")
                         : dialog.conflicts.some(row => dialog.selected[row.path])
                         ? qsTr("Apply %1 selected changes, including the marked local replacements or removals?").arg(dialog.picked.length)
                         : qsTr("Continue with %1 selected file changes?").arg(dialog.picked.length)

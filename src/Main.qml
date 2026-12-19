@@ -41,6 +41,7 @@ ApplicationWindow {
     property var profileDetails: ({})
     property string query: ""
     property string pendingId: ""
+    property string pendingActivation: ""
     property string errorText: ""
     property string toastText: ""
     property bool refreshView: false
@@ -138,7 +139,8 @@ ApplicationWindow {
             profileDetails = ({})
             refreshView = true
         }
-        preview("switch", pid)
+        pendingActivation = pid
+        preview("activate", pid)
     }
     function diff(path, mode, pid, left) {
         backend.run("diff", {path: path, mode: mode || "", id: pid || "", left: left || ""})
@@ -201,6 +203,7 @@ ApplicationWindow {
             if (settings.theme === "Omarchy" && !settings.accent) AppStyle.accent = backend.systemAccent
         }
         function onFailed(reason) {
+            pendingActivation = ""
             errorText = reason
             errorDialog.open()
             if (refreshView) syncView()
@@ -212,7 +215,19 @@ ApplicationWindow {
             if (command === "overview") syncView()
             else if (command === "details" && payload.id === profileId) profileDetails = payload
             else if (command === "configs" && payload.id === configId) configRows = payload.files
-            else if (command === "preview") inspector.showPlan(payload)
+            else if (command === "preview") {
+                const direct = payload.mode === "activate" && pendingActivation === payload.id
+                pendingActivation = ""
+                const files = payload.files || []
+                const review = payload.issue || payload.packages?.length || payload.aur?.length
+                               || files.some(row => ["Conflict", "Modify", "Remove"].includes(row.status))
+                if (direct && !review && (payload.theme || files.some(row => row.selectable || row.status === "Unchanged"))) {
+                    backend.run("apply", {mode: payload.mode, id: payload.id, token: payload.token,
+                                          paths: files.filter(row => row.selectable).map(row => row.path)})
+                } else {
+                    inspector.showPlan(payload)
+                }
+            }
             else if (command === "compare") inspector.showComparison(payload)
             else if (command === "diff") inspector.showDiff(payload)
             else if (command === "apply") inspector.close()
@@ -405,7 +420,20 @@ ApplicationWindow {
         header: Txt { text: confirmation.title; size: 20; strong: true; padding: 20; bottomPadding: 0 }
         contentItem: ColumnLayout {
             spacing: 18
-            Txt { text: confirmation.message; wrapMode: Text.WordWrap; color: AppStyle.muted; Layout.fillWidth: true }
+            ScrollView {
+                id: confirmationScroll
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(confirmationText.implicitHeight, window.height * 0.48)
+                contentWidth: availableWidth
+                clip: true
+                Txt {
+                    id: confirmationText
+                    width: confirmationScroll.availableWidth
+                    text: confirmation.message
+                    wrapMode: Text.WordWrap
+                    color: AppStyle.muted
+                }
+            }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
                 UiButton { text: qsTr("Cancel"); onClicked: confirmation.close() }

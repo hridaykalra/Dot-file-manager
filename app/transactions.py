@@ -101,7 +101,7 @@ class Transactions:
                 return f"Could not clean up empty theme folders: {error}"
         return ""
 
-    def apply(self, state, writes, active, tracked, owners, label, message, theme=None):
+    def apply(self, state, writes, active, tracked, owners, label, message, theme=None, originals=None):
         """Each entry contains the reviewed fingerprint and a frozen desired object."""
         if not writes and not theme:
             raise ValueError("Select at least one file to change")
@@ -120,7 +120,7 @@ class Transactions:
             before[path] = current
             after[path] = desired
         snapshot = self.storage.snapshot(label, before, state.get("active"), state["tracked"],
-                                         state["owners"], automatic=True, theme=theme)
+                                         state["owners"], automatic=True, theme=theme, originals=state["originals"])
         self.storage.record_automatic_backup(state, snapshot["id"])
         journal = dict(id=snapshot["id"], after=after, started=[], directories=sorted(directories), theme=theme)
         write_json(self.storage.journal, journal)
@@ -146,6 +146,8 @@ class Transactions:
                 if self.live.fingerprint(path) != expected:
                     raise ValueError(f"File changed before commit: {path}")
             state.update(committed=snapshot["id"], active=active, tracked=tracked, owners=owners)
+            if originals is not None:
+                state["originals"] = originals
             self.storage.commit(state, message)
         except Exception:
             self.recover()

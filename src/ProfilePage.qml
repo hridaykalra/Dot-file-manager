@@ -312,7 +312,7 @@ Item {
             objectName: "preview-button"
             text: view.selected?.content === "omarchy-theme" ? qsTr("Preview theme") : qsTr("Preview switch")
             enabled: view.canSwitch(view.selected)
-            onTriggered: host.preview("switch", host.profileId)
+            onTriggered: host.preview("activate", host.profileId)
         }
         MenuItem {
             objectName: "profile-inspect-item"

@@ -6,6 +6,8 @@ import shlex
 import shutil
 import signal
 import subprocess
+from tempfile import TemporaryDirectory
+import time
 import tomllib
 
 from files import Tree, parts
@@ -235,10 +237,11 @@ class Desktop:
         return "\n".join(line for line in warning.splitlines() if "Theme retint failed" in line)
 
     def hypr_dependencies(self, data):
-        """Check literal commands from Hyprlang exec directives without running them."""
+        """Check literal startup commands without evaluating Hyprlang or Lua."""
         missing = set()
         for line in data.decode("utf-8", errors="replace").splitlines():
-            command = re.match(r"^\s*exec(?:-once)?\s*=\s*(.+)", line)
+            command = (re.match(r"^\s*exec(?:-once)?\s*=\s*(.+)", line)
+                       or re.match(r"""^\s*hl\.exec_cmd\(["']([^"'$]+)["']\)""", line))
             if not command:
                 continue
             try:
@@ -250,6 +253,59 @@ class Desktop:
                 if not self.which(words[0]):
                     missing.add(words[0])
         return sorted(missing)
+
+    def dependency_plan(self, packages, commands, bundled):
+        package_manager = self.which("pacman")
+        missing_commands = set(commands) - set(bundled)
+        missing_commands = {command for command in missing_commands if not self.which(command)}
+        if not packages or not package_manager:
+            return [], [], sorted(set(packages) | missing_commands)
+        result = subprocess.run([package_manager, "-T", "--", *sorted(packages)], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode not in {0, 127}:
+            raise ValueError(result.stderr.strip() or "Could not check installed Arch packages.")
+        missing = set(result.stdout.splitlines())
+        official = set()
+        if missing:
+            official = set(self.run([package_manager, "-Slq"], 10)[0].splitlines())
+        aur = missing - official
+        helper = self.which("paru") or self.which("yay")
+        unresolved = set() if helper and self.which("xdg-terminal-exec") else aur
+        # Check executable names after the package manager has finished, since packages can provide
+        # commands with different names (e.g. hyprquery provides hyq).
+        if not missing:
+            unresolved |= missing_commands
+        return sorted(missing & official), sorted(aur - unresolved), sorted(unresolved)
+
+    def install_dependencies(self, official, aur):
+        if self.isolated:
+            raise ValueError("System package installation is unavailable in an isolated profile test.")
+        if official:
+            privilege = self.which("pkexec")
+            if not privilege or not Path("/usr/bin/pacman").is_file():
+                raise ValueError("Package installation requires pkexec and a desktop authentication agent.")
+            self.run([privilege, "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--", *official], 900)
+        if aur:
+            helper = self.which("paru") or self.which("yay")
+            terminal = self.which("xdg-terminal-exec")
+            if not helper or not terminal:
+                raise ValueError("The reviewed AUR packages require paru or yay and a desktop terminal.")
+            # Let the package helper display its own recipe review and authenticate in a real terminal.
+            with TemporaryDirectory(prefix="dot-package-result-") as directory:
+                receipt = Path(directory) / "status"
+                command = 'receipt=$1; shift; "$@"; code=$?; printf "%s\\n" "$code" > "$receipt.tmp"; mv -- "$receipt.tmp" "$receipt"'
+                process = subprocess.Popen([terminal, "--", "/bin/bash", "-c", command, "dot-package-install",
+                                            str(receipt), helper, "-S", "--needed", "--", *aur],
+                                           env=self.env, stdin=subprocess.DEVNULL, start_new_session=True)
+                deadline = time.monotonic() + 1800
+                while not receipt.is_file():
+                    if process.poll() is not None:
+                        deadline = min(deadline, time.monotonic() + 2)
+                    if time.monotonic() >= deadline:
+                        raise ValueError("AUR installation did not complete. Check the package terminal.")
+                    time.sleep(0.25)
+                if receipt.read_text().strip() != "0":
+                    raise ValueError("AUR installation was cancelled or failed. The profile files were left in place.")
 
     def reload(self, paths, verify=True):
         if self.isolated or not self.env.get("HYPRLAND_INSTANCE_SIGNATURE"):

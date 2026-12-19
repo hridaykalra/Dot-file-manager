@@ -1,6 +1,6 @@
 pkgname=dot-file-manager
 pkgver=1.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Native Omarchy desktop profile and backup manager'
 arch=('x86_64' 'aarch64')
 license=('MIT')
@@ -18,7 +18,7 @@ build() {
 package() {
     cd "$DOT_MANAGER_PROJECT"
     install -Dm755 build/dot-file-manager "$pkgdir/usr/bin/dot-file-manager"
-    for module in desktop engine files plugins profiles resources storage transactions; do
+    for module in dependencies desktop engine files plugins profiles resources storage transactions; do
         install -Dm644 "app/$module.py" "$pkgdir/usr/share/dot-file-manager/app/$module.py"
     done
     install -Dm644 pkgbuild/dot-file-manager.desktop "$pkgdir/usr/share/applications/dot-file-manager.desktop"
