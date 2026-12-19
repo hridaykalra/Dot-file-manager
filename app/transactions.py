@@ -68,7 +68,8 @@ class Transactions:
             if self.desktop and desktop_started:
                 try:
                     if theme and self.desktop.current_theme() in {theme["before"], theme["after"], ""}:
-                        self.desktop.activate_theme(theme["before"])
+                        if not theme.get("barOnly"):
+                            self.desktop.activate_theme(theme["before"])
                     elif not theme:
                         self.desktop.reload(journal["started"], verify=False)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -140,14 +141,18 @@ class Transactions:
                     raise ValueError("Omarchy's current theme changed. Open a fresh preview.")
                 journal["desktop_started"] = True
                 write_json(self.storage.journal, journal)
-                warning = (self.desktop.activate_theme(theme["after"]) if theme
-                           else self.desktop.reload(writes))
+                if theme:
+                    warning = "" if theme.get("barOnly") else self.desktop.activate_theme(theme["after"])
+                else:
+                    warning = self.desktop.reload(writes)
             for path, expected in after.items():
                 if self.live.fingerprint(path) != expected:
                     raise ValueError(f"File changed before commit: {path}")
             state.update(committed=snapshot["id"], active=active, tracked=tracked, owners=owners)
             if originals is not None:
                 state["originals"] = originals
+            if ".config/omarchy/shell.json" in writes:
+                state["native_bar_overlay"] = theme.get("barTo") if theme else None
             self.storage.commit(state, message)
         except Exception:
             self.recover()

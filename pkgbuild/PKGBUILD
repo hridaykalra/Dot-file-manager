@@ -1,6 +1,6 @@
 pkgname=dot-file-manager
 pkgver=1.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Native Omarchy desktop profile and backup manager'
 arch=('x86_64' 'aarch64')
 license=('MIT')

@@ -22,6 +22,7 @@ Dialog {
     readonly property var displayed: rows.filter(row => (filter.currentIndex <= 0 || filter.currentText === row.status)
                                                  && host.match(row.path, search.text))
     readonly property var changed: rows.filter(row => row.selectable)
+    readonly property bool themeReady: changed.every(row => row.optional || selected[row.path])
     readonly property var conflicts: rows.filter(row => row.status === "Conflict" || row.status === "Remove")
     readonly property var protectedFiles: rows.filter(row => row.status === "Protected" || row.status === "Untouched" || row.status === "Blocked")
 
@@ -181,7 +182,7 @@ Dialog {
                         width: ListView.view.width
                         spacing: 2
                         CheckBox {
-                            visible: !dialog.compare && !dialog.fullSwitch
+                            visible: !dialog.compare && (!dialog.fullSwitch || fileRow.modelData.optional)
                             checked: !!dialog.selected[fileRow.modelData.path]
                             enabled: fileRow.modelData.selectable && !backend.busy
                             Accessible.name: qsTr("Select %1").arg(fileRow.modelData.path)
@@ -294,7 +295,7 @@ Dialog {
             Txt {
                 Layout.fillWidth: true
                 visible: !dialog.compare && !dialog.standalone
-                text: dialog.plan.theme && dialog.picked.length < dialog.changed.length
+                text: dialog.plan.theme && !dialog.themeReady
                       ? qsTr("Select all theme changes to continue.")
                       : qsTr("%1 selected. A backup is saved before writes.").arg(dialog.picked.length)
                 wrapMode: Text.Wrap; size: 12; color: AppStyle.muted
@@ -310,7 +311,7 @@ Dialog {
                 primary: true
                 visible: !dialog.compare && !dialog.standalone
                 enabled: !backend.busy && !dialog.plan.issue && (dialog.plan.theme
-                         ? dialog.picked.length === dialog.changed.length
+                         ? dialog.themeReady
                          : dialog.fullSwitch ? (dialog.picked.length === dialog.changed.length
                                                && (dialog.changed.length > 0 || dialog.rows.some(row => row.status === "Unchanged")))
                          : dialog.picked.length > 0 ||

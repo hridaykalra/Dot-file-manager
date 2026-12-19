@@ -124,6 +124,35 @@ class EngineTests(unittest.TestCase):
         self.assertFalse((self.home / ".config/omarchy/themes" / slug).exists())
         self.assertFalse(self.engine.store.journal.exists())
 
+    def test_theme_can_use_native_bar_and_restore_the_custom_layout(self):
+        desktop, activate = self.setup_themes()
+        shell = ".config/omarchy/shell.json"
+        denon = {"version": 1, "bar": {"id": "denon.shell", "position": "left"},
+                 "disabledPlugins": ["omarchy.menu", "omarchy.notifications"], "idle": {"lock": 99}}
+        original = self.write(self.home, shell, json.dumps(denon))
+        native = {"bar": {"position": "top", "layout": {"left": [{"id": "omarchy.menu"}]}}}
+        self.write(desktop.root, "config/omarchy/shell.json", json.dumps(native))
+        self.write(self.repo, "colors.toml", 'background = "#112233"\nforeground = "#ffffff"\n')
+        self.write(self.repo, "shell.toml", '[bar]\nbackground = "#112233"\n')
+        profile = self.import_profile()
+        plan, rows = self.plan(profile, "activate")
+        self.assertTrue(rows[shell]["optional"] and rows[shell]["selected"])
+        with patch.object(desktop, "activate_theme", side_effect=activate) as apply_theme:
+            self.apply(plan, *(path for path, row in rows.items() if row["selected"] and path != shell))
+            self.assertEqual(json.loads(original.read_text()), denon)
+            self.assertEqual(apply_theme.call_count, 1)
+            plan, rows = self.plan(profile, "activate")
+            self.apply(plan, shell)
+            stock = json.loads(original.read_text())
+            self.assertEqual(stock["bar"], native["bar"])
+            self.assertEqual(stock["idle"], denon["idle"])
+            self.assertEqual(stock["disabledPlugins"], ["omarchy.notifications"])
+            backup = self.engine.store.state()["automatic_history"][0]
+            restore, _ = self.plan(backup, "restore")
+            self.apply(restore, shell)
+            self.assertEqual(json.loads(original.read_text()), denon)
+            self.assertEqual(apply_theme.call_count, 1)
+
     def test_foreign_hyprland_on_omarchy_exposes_standalone_config_only(self):
         self.setup_themes()
         wm = ".config/hypr/hyprland.lua"

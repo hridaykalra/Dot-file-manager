@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 from uuid import uuid4
 
 from dependencies import declared, profile_mappings, project_mappings
@@ -251,7 +252,32 @@ class Engine:
                 issue = f"Move the extra file {unexpected} out of the managed theme folder and review the theme again."
         candidates = {f"{scope}/{path}": dict(source=source, category="Omarchy theme", reason="")
                       for path, source in files.items()}
+        if "shell.toml" in files and not protection(SHELL_PATH, self.state["settings"]):
+            shell_theme, _ = tree.read(files["shell.toml"])
+            if isinstance(tomllib.loads(shell_theme.decode("utf-8")).get("bar"), dict):
+                replacement = self.theme_bar()
+                if replacement:
+                    candidates[SHELL_PATH] = dict(bar_data=replacement, category="Omarchy bar", reason="")
         return candidates, dict(slug=slug, before=current, after=slug), issue
+
+    def theme_bar(self):
+        """Use the stock renderer/layout for a theme that supplies native bar styling."""
+        if not self.desktop.root or self.live.kind(SHELL_PATH) != "file":
+            return None
+        original, mode = self.live.read(SHELL_PATH)
+        config = json.loads(original)
+        if config.get("bar", {}).get("id", "omarchy.bar") == "omarchy.bar":
+            return None
+        defaults = self.desktop.root / "config/omarchy/shell.json"
+        if not defaults.is_file():
+            return None
+        bar = json.loads(defaults.read_bytes())["bar"]
+        config["bar"] = bar
+        visible = {entry["id"] for section in bar["layout"].values() for entry in section}
+        if isinstance(config.get("disabledPlugins"), list):
+            config["disabledPlugins"] = [item for item in config["disabledPlugins"]
+                                         if not isinstance(item, str) or item not in visible]
+        return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode(), mode
 
     def plugin_context(self, pid):
         profile = self.profile(pid)
@@ -261,7 +287,9 @@ class Engine:
         if not candidate or candidate["reason"] or SHELL_PATH in disabled:
             return None
         live = (self.state.get("active") == pid and self.state["owners"].get(SHELL_PATH) == pid
-                and self.live.kind(SHELL_PATH) == "file")
+                and self.live.kind(SHELL_PATH) == "file"
+                and (not self.state.get("native_bar_overlay") or
+                     self.live.fingerprint(SHELL_PATH) != self.state["native_bar_overlay"]))
         data = self.current(SHELL_PATH) if live else self.profiles.read_file(profile, candidate)
         if data[0] is None:
             return None
@@ -403,6 +431,8 @@ class Engine:
     def source_data(self, profile, path, comparing=False, complete=False):
         content, detail = self.content(profile)
         if content == "omarchy-theme":
+            if path == SHELL_PATH and not comparing:
+                return self.theme_plan(profile, detail)[0].get(path, {}).get("bar_data") or (None, 0)
             scope = "theme/" if comparing else f"{THEMES}/{theme_slug(profile['original_name'], profile['id'])}/"
             tree = Tree(profile["folder"])
             source = theme_files(tree, detail).get(path.removeprefix(scope)) if path.startswith(scope) else None
@@ -528,6 +558,8 @@ class Engine:
             if data is None:
                 continue
             observed = self.record((data, mode))
+            if path == SHELL_PATH and observed == self.state.get("native_bar_overlay"):
+                continue
             if observed["hash"] == baseline["hash"] or observed == candidate.get("edit"):
                 continue
             edits = self.state["file_edits"].setdefault(active, {})
@@ -544,7 +576,7 @@ class Engine:
             backup = self.store.backup(pid)
             if "theme" in backup:
                 current = self.desktop.current_theme()
-                theme = backup["theme"] | dict(before=current, after=backup["theme"]["before"])
+                theme = backup["theme"] | dict(before=current, after=backup["theme"]["before"], barOnly=False)
                 will_install = (theme["after"] == theme["slug"] and
                                 bool(backup["entries"].get(f"{THEMES}/{theme['slug']}/colors.toml")))
                 issue = self.desktop.theme_issue(current) or self.desktop.theme_issue(theme["after"], will_install)
@@ -559,6 +591,9 @@ class Engine:
                 notice = ("Omarchy will generate its application configs and refresh the desktop. "
                           "The preview lists the palette, appearance files and wallpapers that will be installed. "
                           "Bundled Lua, terminal launch settings and scripts are omitted.")
+                if SHELL_PATH in candidates:
+                    notice += (" This theme includes Omarchy bar styling. The built-in bar is selected below so that "
+                               "styling is visible. Clear the bar change to keep your custom bar.")
                 for path, item in candidates.items():
                     item["reason"] = destination_issue(path, settings, theme)
             else:
@@ -610,6 +645,8 @@ class Engine:
                     before = self.record(self.current(path))
                     if backup:
                         desired = self.backup_data(backup, path)
+                    elif "bar_data" in item:
+                        desired = item["bar_data"]
                     elif "baseline" in item:
                         desired = self.store.blob(item["baseline"])
                     else:
@@ -632,15 +669,18 @@ class Engine:
                         else:
                             status = "Conflict"
                             reason = "Existing local content. Select to explicitly replace it."
+                    if "bar_data" in item:
+                        reason = "Use the built-in bar for the theme's styling. Clear this change to keep your custom bar."
                 except (OSError, ValueError, KeyError) as error:
                     status, reason = "Blocked", str(error)
             rows.append(dict(path=path, category=item["category"], status=status, reason=reason,
                              departing="baseline" in item,
+                             optional="bar_data" in item,
                              before=before, after=after, selectable=status in {"Create", "Modify", "Conflict", "Remove"},
                              selected=status in {"Create", "Modify"} or (bool(theme and backup) and status == "Remove")
-                             or (target == "activate" and status in {"Conflict", "Remove"})))
+                             or ((target == "activate" or "bar_data" in item) and status in {"Conflict", "Remove"})))
         if (theme or target == "activate") and not issue:
-            blocked = next((row for row in rows if row["status"] in {"Blocked", "Protected"}), None)
+            blocked = next((row for row in rows if not row["optional"] and row["status"] in {"Blocked", "Protected"}), None)
             if not theme:
                 blocked = next((row for row in rows if row["status"] == "Blocked"
                                 or (row["status"] == "Protected" and "different format" in row["reason"])), None)
@@ -697,9 +737,9 @@ class Engine:
                           else mappings(self.complete_profile(profile) if target == "activate" else profile,
                                         self.state["settings"]))
         selection = set(paths)
-        if theme and selection != {row["path"] for row in plan["files"] if row["selectable"]}:
+        if theme and not {row["path"] for row in plan["files"] if row["selectable"] and not row["optional"]} <= selection:
             raise ValueError("Select every change to apply or restore a complete Omarchy theme.")
-        if target == "activate" and selection != {row["path"] for row in plan["files"] if row["selectable"]}:
+        if target == "activate" and not theme and selection != {row["path"] for row in plan["files"] if row["selectable"]}:
             raise ValueError("A full switch must apply every profile change.")
         writes = {}
         tracked = dict(self.state["tracked"])
@@ -714,6 +754,8 @@ class Engine:
                     desired = self.backup_data(backup, path)
                 elif row["departing"]:
                     desired = self.store.blob(originals[path])
+                elif row["optional"]:
+                    desired = candidates[path]["bar_data"]
                 else:
                     desired = self.profiles.read_file(profile, candidates[path])
                 if not backup and not row["departing"]:
@@ -748,6 +790,12 @@ class Engine:
         if selection != set(writes):
             raise ValueError("The selection contains an invalid path")
         if theme:
+            if SHELL_PATH in writes:
+                if not backup:
+                    self.save_active_edits()
+                theme = theme | {"barFrom": self.state.get("native_bar_overlay"),
+                                 "barTo": backup["theme"].get("barFrom") if backup else writes[SHELL_PATH][1],
+                                 "barOnly": set(writes) == {SHELL_PATH} and theme["before"] == theme["after"]}
             message = f"{'Restored' if backup else 'Applied'} Omarchy theme · {plan['name']}"
             label = f"Before {'restoring' if backup else 'applying'} · {plan['name']}"
             warning = self.transaction.apply(self.state, writes, self.state.get("active"), tracked, owners, label,
